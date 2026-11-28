@@ -1,20 +1,28 @@
-//! The main window: tabs, filters, a virtualised card grid with group headers, and a detail panel.
+//! Blueprint Collection: tabs, filters, a virtualised card grid with group headers, and a
+//! detail panel. The first tool on Slipway's hub.
 
-use crate::data::{self, Collection, Edit, Entry, ME_MAX, Progress, TABS, TE_MAX};
-use crate::esi::{self, Account, SyncedOriginal};
-use crate::updater::{self, UpdateInfo};
-use std::collections::HashMap;
-use crate::icons::Icons;
-use crate::theme::*;
+mod motifs;
+pub mod store;
+
+use self::motifs::{Motif, paint_motif, paint_sweep};
+use self::store::{Collection, Edit, State};
+use super::{Summary, Tone, Tool};
+use crate::core::esi::{self, Account, SyncResult, SyncedOriginal};
+use crate::core::gamedata::{self as data, Entry, ME_MAX, TABS, TE_MAX};
+use crate::core::icons::Icons;
+use crate::core::settings::Settings;
+use crate::core::shared::{Request, Shared};
+use crate::core::theme::*;
+use crate::core::widgets::*;
 use eframe::egui::{
-    self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    Ui, Vec2, pos2, vec2,
+    self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-const CARD_W: f32 = 300.0;
-const CARD_H: f32 = 196.0;
+pub(crate) const CARD_W: f32 = 300.0;
+pub(crate) const CARD_H: f32 = 196.0;
 const GAP: f32 = 10.0;
 const CELL_W: f32 = CARD_W + GAP;
 const CELL_H: f32 = CARD_H + GAP;
@@ -59,13 +67,8 @@ enum Row {
 
 enum Dialog {
     None,
-    Preferences,
-    FirstRun,
     Message { title: String, body: String },
     ConfirmRestore(PathBuf),
-    About,
-    ReleaseNotes(String, String),
-    UpdateFailed(String),
 }
 
 #[derive(Clone, PartialEq)]
@@ -87,9 +90,14 @@ struct Filters {
     chars: Option<BTreeSet<String>>,
 }
 
-pub struct TrackerApp {
+pub struct CollectionTool {
     dir: PathBuf,
-    entries: Vec<Entry>,
+    // Copies of the shared data (cheap `Arc` clones), refreshed when `Shared::rev` changes.
+    entries: Arc<Vec<Entry>>,
+    accounts: Arc<Vec<Account>>,
+    details: Arc<HashMap<u32, Vec<SyncedOriginal>>>,
+    jobs: Arc<Vec<esi::Job>>,
+    seen_rev: u64,
     coll: Collection,
     icons: Icons,
     f: Filters,
@@ -99,8 +107,7 @@ pub struct TrackerApp {
     collapse_changed: bool,
     /// Clicking a group card opens it (true) or expands it in place (false). Saved in settings.json.
     open_groups: bool,
-    /// Card style read from settings.json, applied to the egui context once it's available.
-    loaded_style: CardStyle,
+    settings_dirty: bool,
     /// Scroll position of the group overview, restored when leaving a group.
     overview_scroll: f32,
     pending_scroll: Option<f32>,
@@ -111,63 +118,25 @@ pub struct TrackerApp {
     groups: Vec<String>,
     selected: Option<u32>,
     notes: (u32, String),
-    build: Option<Progress>,
     dialog: Dialog,
-    test: Option<TestHook>,
-    // EVE character sync
-    accounts: Vec<Account>,
-    details: HashMap<u32, Vec<SyncedOriginal>>,
-    login: Option<esi::Login>,
-    sync: Option<esi::Sync>,
-    sync_manual: bool,
-    sync_status: String,
-    /// Longer explanation, shown when hovering the status.
-    sync_detail: String,
-    sync_failed: bool,
-    jobs: Vec<esi::Job>,
+    /// Automated screenshot run: animations jump ahead so the sweep is mid-card.
+    test: bool,
     animating: bool,
-    // in-app updates
-    update_check: Option<updater::Shared>,
-    update_manual: bool,
-    update_avail: Option<UpdateInfo>,
-    update_hidden: bool,
-    update_install: Option<updater::Shared>,
-    checked_updates: bool,
-    started_sync: bool,
-    ctx: Option<egui::Context>,
 }
 
-/// For automated screenshots: BPO_SCREENSHOT=out.png [BPO_TEST_TAB=1] [BPO_TEST_SORT=1] [BPO_TEST_SELECT=id]
-struct TestHook {
-    out: PathBuf,
-    frame: u32,
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl TrackerApp {
-    pub fn new(ctx: egui::Context) -> Self {
-        let dir = data::data_dir();
-        let entries = data::load_entries(&dir.join("bpos.json")).unwrap_or_default();
-        let coll = Collection::load(dir.join("collection.json"));
-        let icons = Icons::new(dir.join("icons"), ctx.clone());
+impl CollectionTool {
+    /// For automated screenshots: BPO_SCREENSHOT=out.png [BPO_TEST_TAB=1] [BPO_TEST_SORT=1] [BPO_TEST_SELECT=id] …
+    pub fn new(sh: &Shared) -> Self {
+        let dir = sh.dir.clone();
         let mut app = Self {
-            dialog: if entries.is_empty() {
-                Dialog::FirstRun
-            } else if entries.iter().all(|e| e.market_path.is_empty()) {
-                // Data built by an older version: no market tree, so groups can't be combined yet.
-                Dialog::Message {
-                    title: "Game data needs a refresh".into(),
-                    body: "Groups are now combined into broader sections (e.g. all missiles together), \
-                           which needs the game data rebuilt once.\n\nUse File › Download / update game data."
-                        .into(),
-                }
-            } else {
-                Dialog::None
-            },
+            coll: Collection::load(dir.join("collection.json")),
+            icons: Icons::new(dir.join("icons"), sh.ctx.clone()),
             dir,
-            entries,
-            coll,
-            icons,
+            entries: sh.entries.clone(),
+            accounts: sh.accounts.clone(),
+            details: sh.details.clone(),
+            jobs: sh.jobs.clone(),
+            seen_rev: sh.rev,
             f: Filters {
                 tab: 0,
                 search: String::new(),
@@ -182,10 +151,10 @@ impl TrackerApp {
                 chars: None,
             },
             applied: None,
-            collapsed: BTreeSet::new(),
+            collapsed: sh.settings.get::<Vec<(String, String)>>("collapsed").unwrap_or_default().into_iter().collect(),
             collapse_changed: false,
-            open_groups: true,
-            loaded_style: CardStyle::Chamfered,
+            open_groups: sh.settings.get("open_groups").unwrap_or(true),
+            settings_dirty: false,
             overview_scroll: 0.0,
             pending_scroll: None,
             applied_rev: 0,
@@ -195,32 +164,11 @@ impl TrackerApp {
             groups: Vec::new(),
             selected: None,
             notes: (0, String::new()),
-            build: None,
-            test: None,
-            accounts: Vec::new(),
-            details: HashMap::new(),
-            login: None,
-            sync: None,
-            sync_manual: false,
-            sync_status: String::new(),
-            sync_detail: String::new(),
-            sync_failed: false,
-            jobs: Vec::new(),
+            dialog: Dialog::None,
+            test: sh.test,
             animating: false,
-            update_check: None,
-            update_manual: false,
-            update_avail: None,
-            update_hidden: false,
-            update_install: None,
-            checked_updates: false,
-            started_sync: false,
-            ctx: None,
         };
-        app.accounts = esi::load_accounts(&esi::accounts_path(&app.dir));
-        app.details = esi::load_details(&esi::details_path(&app.dir));
-        app.jobs = esi::load_jobs(&esi::jobs_path(&app.dir));
-        app.load_settings();
-        if let Some(out) = std::env::var_os("BPO_SCREENSHOT") {
+        if sh.test {
             let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
             app.f.tab = num("BPO_TEST_TAB").unwrap_or(0);
             app.f.sort = num("BPO_TEST_SORT").unwrap_or(SORT_GROUP);
@@ -228,12 +176,6 @@ impl TrackerApp {
             app.f.status = num("BPO_TEST_STATUS").unwrap_or(0);
             app.selected = num("BPO_TEST_SELECT").map(|v| v as u32);
             app.f.search = std::env::var("BPO_TEST_SEARCH").unwrap_or_default();
-            if let Ok(v) = std::env::var("BPO_TEST_UPDATE") {
-                app.update_avail = Some(UpdateInfo { version: v, notes: String::new(), url: String::new(), size: 0 });
-            }
-            if std::env::var_os("BPO_TEST_ABOUT").is_some() {
-                app.dialog = Dialog::About;
-            }
             if let Ok(c) = std::env::var("BPO_TEST_CHARS") {
                 app.f.chars = Some(c.split(',').map(str::to_string).collect());
             }
@@ -249,202 +191,40 @@ impl TrackerApp {
             if let Ok(g) = std::env::var("BPO_TEST_COLLAPSE") {
                 app.collapsed.insert(("Ship".into(), g));
             }
-            app.test = Some(TestHook { out: out.into(), frame: 0, done: Default::default() });
         }
-        if let Ok(v) = std::env::var("BPO_TEST_STYLE") {
-            app.loaded_style = CardStyle::from_key(&v).unwrap_or(app.loaded_style);
-        }
-        if std::env::var_os("BPO_TEST_PREFS").is_some() {
-            app.dialog = Dialog::Preferences;
-        }
-        set_card_style(&ctx, app.loaded_style);
         app.refresh_options();
         app
     }
 
-    // ------------------------------------------------------------------ EVE login + sync
-    fn start_login(&mut self, ctx: &egui::Context) {
-        if self.login.is_none() {
-            self.login = Some(esi::start_login(ctx.clone()));
+    /// The hub tile's numbers. Fixed rules, whatever the tool's filters are set to: market listed
+    /// only, unobtainable tiers only if owned, ignored left out, all tabs and all characters.
+    fn hub_stats(entries: &[Entry], coll: &Collection) -> (usize, usize, usize) {
+        let (mut counted, mut owned, mut full) = (0, 0, 0);
+        for e in entries.iter().filter(|e| e.market) {
+            let s = coll.get(e.id);
+            if s.ignored || (UNOBTAINABLE.contains(&e.tech.as_str()) && !s.owned) {
+                continue;
+            }
+            counted += 1;
+            owned += s.owned as usize;
+            full += s.fully_researched() as usize;
         }
+        (counted, owned, full)
     }
 
-    fn start_sync(&mut self, manual: bool) {
-        if self.sync.is_some() || self.accounts.is_empty() {
-            return;
+    fn tool_menu(&mut self, ui: &mut Ui) {
+        if ui.button("Export collection to CSV…").clicked() {
+            self.export_csv();
+            ui.close();
         }
-        if let Some(ctx) = &self.ctx {
-            self.sync = Some(esi::start_sync(self.accounts.clone(), ctx.clone()));
-            self.sync_manual = manual;
-            self.sync_status = "Syncing with EVE…".into();
-            self.sync_detail.clear();
-            self.sync_failed = false;
+        if ui.button("Back up collection…").clicked() {
+            self.backup();
+            ui.close();
         }
-    }
-
-    // ------------------------------------------------------------------ updates
-    fn check_for_updates(&mut self, manual: bool) {
-        if self.update_check.is_some() || self.update_install.is_some() {
-            return;
-        }
-        if let Some(ctx) = &self.ctx {
-            self.update_check = Some(updater::spawn_check(ctx.clone()));
-            self.update_manual = manual;
-        }
-    }
-
-    fn poll_updates(&mut self) {
-        let checked = self.update_check.as_ref().and_then(|s| s.lock().ok().and_then(|mut g| g.check.take()));
-        if let Some(result) = checked {
-            self.update_check = None;
-            match result {
-                Ok(Some(info)) => {
-                    self.update_avail = Some(info);
-                    self.update_hidden = false;
-                }
-                Ok(None) if self.update_manual => {
-                    self.dialog = Dialog::Message {
-                        title: "You're up to date".into(),
-                        body: format!("Version {} is the latest release.", data::VERSION),
-                    };
-                }
-                Err(e) if self.update_manual => {
-                    self.dialog = Dialog::Message { title: "Couldn't check for updates".into(), body: e };
-                }
-                _ => {} // quiet for the automatic start-up check
-            }
-        }
-        let installed = self.update_install.as_ref().and_then(|s| s.lock().ok().and_then(|mut g| g.install.take()));
-        if let Some(result) = installed {
-            self.update_install = None;
-            match result.and_then(|exe| {
-                self.coll.save();
-                self.save_settings();
-                updater::relaunch(&exe)
-            }) {
-                Ok(()) => {
-                    if let Some(ctx) = &self.ctx {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                }
-                Err(e) => self.dialog = Dialog::UpdateFailed(e),
-            }
-        }
-    }
-
-    /// The gold-edged strip that offers a new version.
-    fn update_banner(&mut self, ui: &mut Ui) {
-        let Some(info) = self.update_avail.clone() else { return };
-        if self.update_hidden && self.update_install.is_none() {
-            return;
-        }
-        egui::Frame::new()
-            .fill(CHARCOAL)
-            .stroke(Stroke::new(1.0, pale_gold_a(140)))
-            .corner_radius(frame_radius(8))
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if let Some(st) = &self.update_install {
-                        let (done, total) = st.lock().map(|g| (g.downloaded, g.total)).unwrap_or_default();
-                        ui.spinner();
-                        ui.label(RichText::new(format!("Downloading version {}…", info.version)).color(GOLD_PALE));
-                        let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-                        ui.add(egui::ProgressBar::new(frac).fill(GOLD).desired_width(220.0).desired_height(6.0));
-                        ui.label(
-                            RichText::new(format!("{:.1} / {:.1} MB", done as f64 / 1e6, total as f64 / 1e6))
-                                .color(MUTED),
-                        );
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                    } else {
-                        ui.label(RichText::new(format!("Version {} is available", info.version)).font(font_bold(13.5)).color(GOLD));
-                        ui.label(RichText::new(format!("(you have {})", data::VERSION)).color(MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Later").clicked() {
-                                self.update_hidden = true;
-                            }
-                            if ui.button("What's new").clicked() {
-                                self.dialog = Dialog::ReleaseNotes(info.version.clone(), info.notes.clone());
-                            }
-                            let btn = egui::Button::new(RichText::new("Update and restart").color(GROUND).font(font_bold(13.5)))
-                                .fill(GOLD);
-                            if ui.add(btn).clicked()
-                                && let Some(ctx) = &self.ctx {
-                                    self.coll.save();
-                                    self.update_install = Some(updater::spawn_install(info.clone(), ctx.clone()));
-                                }
-                        });
-                    }
-                });
-            });
-        ui.add_space(6.0);
-    }
-
-    fn poll_esi(&mut self) {
-        let login_result = self.login.as_ref().and_then(|l| l.state.lock().ok().and_then(|mut g| g.result.take()));
-        if let Some(result) = login_result {
-            self.login = None;
-            match result {
-                Ok(acc) => {
-                    self.accounts.retain(|a| a.character_id != acc.character_id);
-                    self.accounts.push(acc);
-                    self.accounts.sort_by_key(|a| a.name.to_lowercase());
-                    esi::save_accounts(&esi::accounts_path(&self.dir), &self.accounts);
-                    self.start_sync(true);
-                }
-                Err(e) => {
-                    self.dialog = Dialog::Message { title: "EVE login didn't complete".into(), body: e };
-                }
-            }
-        }
-        let sync_result = self.sync.as_ref().and_then(|s| s.result.lock().ok().and_then(|mut g| g.take()));
-        if let Some(r) = sync_result {
-            self.sync = None;
-            // Keep accounts' rotated tokens, but don't resurrect characters removed mid-sync.
-            for updated in r.accounts {
-                if let Some(a) = self.accounts.iter_mut().find(|a| a.character_id == updated.character_id) {
-                    *a = updated;
-                }
-            }
-            esi::save_accounts(&esi::accounts_path(&self.dir), &self.accounts);
-            if r.synced.is_empty() {
-                self.sync_failed = true;
-                self.sync_status = "Sync failed".into();
-            } else {
-                // Only apply when every character synced, so a temporary error can't
-                // mark another character's blueprints as missing.
-                if r.errors.is_empty() {
-                    let keep: std::collections::HashSet<u32> = r.in_jobs_unlisted.iter().copied().collect();
-                    let (added, changed, removed) = self.coll.apply_sync(&r.owned, &keep);
-                    self.details = r.details;
-                    self.jobs = r.jobs;
-                    esi::save_jobs(&esi::jobs_path(&self.dir), &self.jobs);
-                    esi::save_details(&esi::details_path(&self.dir), &self.details);
-                    self.coll.save();
-                    self.refilter_if_needed(true);
-                    let mut parts = vec![format!("{added} new"), format!("{changed} updated")];
-                    if removed > 0 {
-                        parts.push(format!("{removed} no longer owned"));
-                    }
-                    self.sync_status = format!("Synced {} · {}", now_hhmm(), parts.join(", "));
-                    if !r.without_job_scope.is_empty() {
-                        self.sync_status += " · log in again for research";
-                        self.sync_detail = format!(
-                            "To track research and other industry jobs, log these characters in again \
-                             (Characters › Log in with EVE): {}",
-                            r.without_job_scope.join(", ")
-                        );
-                    }
-                } else {
-                    self.sync_failed = true;
-                    self.sync_status = "Sync incomplete, nothing changed".into();
-                }
-            }
-            if !r.errors.is_empty() && (self.sync_manual || self.accounts.iter().any(|a| a.needs_login)) {
-                self.dialog = Dialog::Message { title: "EVE sync problems".into(), body: r.errors.join("\n") };
-            } else if !r.errors.is_empty() {
-                self.sync_detail = r.errors.join("\n");
+        if ui.button("Restore collection from backup…").clicked() {
+            ui.close();
+            if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                self.dialog = Dialog::ConfirmRestore(p);
             }
         }
     }
@@ -483,74 +263,8 @@ impl TrackerApp {
         .on_hover_text("Show the blueprints of some characters only. Hand-ticked blueprints appear under All characters.");
     }
 
-    fn characters_menu(&mut self, ui: &mut Ui) {
-        if ui.button("Log in with EVE (add character)…").clicked() {
-            self.start_login(ui.ctx());
-            ui.close();
-        }
-        let can_sync = !self.accounts.is_empty() && self.sync.is_none();
-        if ui.add_enabled(can_sync, egui::Button::new("Sync now")).clicked() {
-            self.start_sync(true);
-            ui.close();
-        }
-        if !self.accounts.is_empty() {
-            ui.separator();
-        }
-        let mut remove = None;
-        let mut relogin = false;
-        for a in &self.accounts {
-            ui.menu_button(if a.needs_login { format!("{}  (log in again)", a.name) } else { a.name.clone() }, |ui| {
-                if a.needs_login && ui.button("Log in again…").clicked() {
-                    relogin = true;
-                    ui.close();
-                }
-                if ui.button("Remove this character").clicked() {
-                    remove = Some(a.character_id);
-                    ui.close();
-                }
-            });
-        }
-        if relogin {
-            self.start_login(ui.ctx());
-        }
-        if let Some(id) = remove {
-            self.accounts.retain(|a| a.character_id != id);
-            esi::save_accounts(&esi::accounts_path(&self.dir), &self.accounts);
-            self.f.chars = None;
-            self.sync_status = "Character removed. Sync to update owned blueprints.".into();
-        }
-    }
 
-    fn load_settings(&mut self) {
-        #[derive(serde::Deserialize, Default)]
-        #[serde(default)]
-        struct Settings {
-            collapsed: Vec<(String, String)>,
-            open_groups: Option<bool>,
-            card_style: Option<String>,
-            animations: Option<bool>,
-        }
-        let s: Settings = std::fs::read_to_string(self.dir.join("settings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        self.collapsed = s.collapsed.into_iter().collect();
-        self.open_groups = s.open_groups.unwrap_or(true);
-        set_animations(s.animations.unwrap_or(true));
-        self.loaded_style = s.card_style.as_deref().and_then(CardStyle::from_key).unwrap_or(CardStyle::Chamfered);
-    }
 
-    fn save_settings(&self) {
-        let json = serde_json::json!({
-            "collapsed": self.collapsed.iter().collect::<Vec<_>>(),
-            "open_groups": self.open_groups,
-            "card_style": card_style().key(),
-            "animations": animations(),
-        });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&json) {
-            let _ = data::atomic_write(&self.dir.join("settings.json"), &bytes);
-        }
-    }
 
     fn set_collapsed(&mut self, keys: Vec<(String, String)>, collapse: bool) {
         for k in keys {
@@ -561,7 +275,7 @@ impl TrackerApp {
             }
         }
         self.collapse_changed = true;
-        self.save_settings();
+        self.settings_dirty = true;
     }
 
     fn visible_group_keys(&self) -> Vec<(String, String)> {
@@ -746,46 +460,14 @@ impl TrackerApp {
     }
 
     // ------------------------------------------------------------------ data actions
-    fn start_build(&mut self, zip: Option<PathBuf>, ctx: &egui::Context) {
-        if self.build.is_none() {
-            self.build = Some(data::spawn_build(zip, ctx.clone()));
-        }
-    }
 
-    fn poll_build(&mut self) {
-        let Some(p) = &self.build else { return };
-        let result = p.lock().ok().and_then(|mut g| g.result.take());
-        let Some(result) = result else { return };
-        self.build = None;
-        match result {
-            Ok(entries) => {
-                if let Ok(json) = serde_json::to_vec(&entries) {
-                    let _ = data::atomic_write(&self.dir.join("bpos.json"), &json);
-                }
-                let n = entries.len();
-                self.entries = data::load_entries(&self.dir.join("bpos.json")).unwrap_or(entries);
-                self.refresh_options();
-                self.refilter_if_needed(true);
-                self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.") };
-            }
-            Err(e) => {
-                self.dialog = Dialog::Message {
-                    title: "Couldn't build the blueprint list".into(),
-                    body: format!(
-                        "{e}\n\nYou can download the JSONL zip yourself from developers.eveonline.com (Static Data) \
-                         and use File › Build from a local SDE zip."
-                    ),
-                };
-            }
-        }
-    }
 
     fn export_csv(&mut self) {
         let Some(path) = rfd::FileDialog::new().set_file_name("bpo_collection.csv").add_filter("CSV", &["csv"]).save_file()
         else {
             return;
         };
-        self.dialog = match data::export_csv(&path, &self.entries, &self.coll) {
+        self.dialog = match store::export_csv(&path, &self.entries, &self.coll) {
             Ok(()) => Dialog::Message { title: "Exported".into(), body: format!("Saved to {}", path.display()) },
             Err(e) => Dialog::Message { title: "Export failed".into(), body: e.to_string() },
         };
@@ -805,65 +487,12 @@ impl TrackerApp {
         }
     }
 
-    fn open_data_folder(&self) {
-        let cmd = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        let _ = std::process::Command::new(cmd).arg(&self.dir).spawn();
-    }
 
     // ------------------------------------------------------------------ UI: top area
-    fn menu_bar(&mut self, ui: &mut Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("Download / update game data").clicked() {
-                    self.start_build(None, ui.ctx());
-                }
-                if ui.button("Build from a local SDE zip…").clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("Zip", &["zip"]).pick_file() {
-                        self.start_build(Some(p), ui.ctx());
-                    }
-                ui.separator();
-                if ui.button("Export collection to CSV…").clicked() {
-                    self.export_csv();
-                }
-                if ui.button("Back up collection…").clicked() {
-                    self.backup();
-                }
-                if ui.button("Restore collection from backup…").clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                        self.dialog = Dialog::ConfirmRestore(p);
-                    }
-                ui.separator();
-                if ui.add(egui::Button::new("Preferences…").shortcut_text("Ctrl+,")).clicked() {
-                    self.dialog = Dialog::Preferences;
-                }
-                ui.separator();
-                if ui.button("Open data folder").clicked() {
-                    self.open_data_folder();
-                }
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("Characters", |ui| self.characters_menu(ui));
-            ui.menu_button("Help", |ui| {
-                if ui.button("Check for updates…").clicked() {
-                    self.update_hidden = false;
-                    if self.update_avail.is_none() {
-                        self.check_for_updates(true);
-                    }
-                    ui.close();
-                }
-                if ui.button(format!("About {}", data::APP_NAME)).clicked() {
-                    self.dialog = Dialog::About;
-                    ui.close();
-                }
-            });
-        });
-    }
 
     /// What a card shows. With a character view active, ownership and ME/TE come only from
     /// those characters' synced originals; favourites, notes and ignores are kept.
-    fn view_state(&self, id: u32) -> data::State {
+    fn view_state(&self, id: u32) -> State {
         let mut s = self.coll.get(id).clone();
         let Some(chars) = &self.f.chars else { return s };
         let mut qty = 0;
@@ -922,9 +551,13 @@ impl TrackerApp {
         (counted, owned, full)
     }
 
-    fn header_area(&mut self, ui: &mut Ui) {
+    fn header_area(&mut self, ui: &mut Ui, sh: &mut Shared) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            if home_button(ui).on_hover_text("Back to the hub (Ctrl+H)").clicked() {
+                sh.requests.push(Request::Home);
+            }
+            ui.label(RichText::new("›").font(font_bold(22.0)).color(MUTED));
             ui.label(RichText::new("Blueprint Collection").font(font_bold(26.0)));
             ui.add_space(16.0);
             let (counted, owned, full) = self.stats_text();
@@ -948,24 +581,24 @@ impl TrackerApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.accounts.is_empty() {
                     if ui.button("Log in with EVE").on_hover_text("Fill in your collection from your characters' blueprints").clicked() {
-                        self.start_login(ui.ctx());
+                        sh.start_login();
                     }
                 } else {
                     let names: Vec<_> = self.accounts.iter().map(|a| a.name.as_str()).collect();
                     let sync_btn = ui
-                        .add_enabled(self.sync.is_none(), egui::Button::new("Sync"))
+                        .add_enabled(sh.sync.is_none(), egui::Button::new("Sync"))
                         .on_hover_text(format!("Read blueprints from: {}", names.join(", ")));
                     if sync_btn.clicked() {
-                        self.start_sync(true);
+                        sh.start_sync(true);
                     }
-                    if self.sync.is_some() {
+                    if sh.sync.is_some() {
                         ui.spinner();
                     }
-                    let color = if self.sync_failed { MISSING_WARN } else { MUTED };
+                    let color = if sh.sync_failed { MISSING_WARN } else { MUTED };
                     // Keep the status short so it can't push the header around; details on hover.
-                    let status = ui.add(egui::Label::new(RichText::new(&self.sync_status).color(color)).truncate());
-                    if !self.sync_detail.is_empty() {
-                        status.on_hover_text(&self.sync_detail);
+                    let status = ui.add(egui::Label::new(RichText::new(&sh.sync_status).color(color)).truncate());
+                    if !sh.sync_detail.is_empty() {
+                        status.on_hover_text(&sh.sync_detail);
                     }
                     if self.accounts.len() > 1 {
                         self.character_picker(ui);
@@ -1233,7 +866,7 @@ impl TrackerApp {
                 })
             });
         if researching {
-            let t = ui.input(|i| i.time) as f32 + if self.test.is_some() { 2.6 } else { 0.0 };
+            let t = ui.input(|i| i.time) as f32 + if self.test { 2.6 } else { 0.0 };
             paint_sweep(&ui.painter_at(rect.shrink(1.0)), rect, t);
         }
         shape_stroke(&p, rect, 10.0, CUT, Stroke::new(if complete { 2.0 } else { 1.2 }, border));
@@ -1311,7 +944,7 @@ impl TrackerApp {
                 self.open_groups = open;
                 self.leave_group();
                 self.collapse_changed = true;
-                self.save_settings();
+                self.settings_dirty = true;
             }
         }
     }
@@ -1384,7 +1017,7 @@ impl TrackerApp {
             None
         };
         // (screenshot tests jump ahead so the sweep is mid-card)
-        let anim_t = ui.input(|i| i.time) as f32 + if self.test.is_some() { 2.6 } else { 0.0 };
+        let anim_t = ui.input(|i| i.time) as f32 + if self.test { 2.6 } else { 0.0 };
 
         let base = ui.scope_id().with(("card", id));
         let card_resp = ui.interact(rect, base, Sense::click());
@@ -1709,7 +1342,7 @@ impl TrackerApp {
         }
     }
 
-    fn ownership_controls(&mut self, ui: &mut Ui, e: &Entry, s: &data::State) {
+    fn ownership_controls(&mut self, ui: &mut Ui, e: &Entry, s: &State) {
         let mut owned = s.owned;
         if ui.checkbox(&mut owned, "Owned").changed() {
             self.coll.edit(e.id, Edit::Owned(owned));
@@ -1742,102 +1375,12 @@ impl TrackerApp {
     }
 
     // ------------------------------------------------------------------ dialogs
-    fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(login) = &self.login {
-            let url = login.state.lock().map(|g| g.url.clone()).unwrap_or_default();
-            let mut cancel = false;
-            egui::Modal::new(egui::Id::unique("login")).show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.label(RichText::new("Log in with EVE").font(font_bold(17.0)));
-                ui.add_space(6.0);
-                ui.label(
-                    "Your browser should have opened EVE's login page. Pick a character and approve access \
-                     to its blueprints, then come back here.",
-                );
-                ui.label(RichText::new("Slipway only asks to read blueprints. It can't see or change anything else.").color(MUTED));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    if ui.button("Open the page again").clicked() {
-                        esi::open_in_browser(&url);
-                    }
-                    if ui.button("Copy link").clicked() {
-                        ui.ctx().copy_text(url.clone());
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-            if cancel {
-                login.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                self.login = None;
-            }
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            return;
-        }
-        if let Some(p) = &self.build {
-            let (msg, done, total) = p.lock().map(|g| (g.message.clone(), g.done, g.total)).unwrap_or_default();
-            egui::Modal::new(egui::Id::unique("build")).show(ctx, |ui| {
-                ui.set_width(420.0);
-                ui.label(RichText::new("Updating game data").font(font_bold(16.0)));
-                ui.add_space(6.0);
-                let (frac, text) = if total > 100 {
-                    (done as f32 / total as f32, format!("{msg}  {:.1} / {:.1} MB", done as f64 / 1e6, total as f64 / 1e6))
-                } else if total > 0 {
-                    (done as f32 / total as f32, msg)
-                } else {
-                    (0.0, format!("{msg}  {:.1} MB", done as f64 / 1e6))
-                };
-                ui.label(text);
-                ui.add(egui::ProgressBar::new(frac).fill(GOLD).desired_height(8.0));
-            });
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            return;
-        }
+    fn draw_dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
         match &self.dialog {
             Dialog::None => {}
-            Dialog::FirstRun => {
-                let mut action = 0;
-                egui::Modal::new(egui::Id::unique("first")).show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new("Game data needed").font(font_bold(17.0)));
-                    ui.add_space(6.0);
-                    ui.label(
-                        "Slipway needs the list of blueprints from EVE's official Static Data Export.\n\n\
-                         Download it now? It's a one-off download of roughly 100 MB; only the blueprint list is kept.",
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(RichText::new("Download").color(GROUND).font(font_bold(13.5))).fill(GOLD)).clicked() {
-                            action = 1;
-                        }
-                        if ui.button("Use a local SDE zip…").clicked() {
-                            action = 2;
-                        }
-                        if ui.button("Later").clicked() {
-                            action = 3;
-                        }
-                    });
-                });
-                match action {
-                    1 => {
-                        close = true;
-                        self.start_build(None, ctx);
-                    }
-                    2 => {
-                        close = true;
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Zip", &["zip"]).pick_file() {
-                            self.start_build(Some(p), ctx);
-                        }
-                    }
-                    3 => close = true,
-                    _ => {}
-                }
-            }
             Dialog::Message { title, body } => {
-                let r = egui::Modal::new(egui::Id::unique("msg")).show(ctx, |ui| {
+                let r = egui::Modal::new(egui::Id::unique("coll_msg")).show(ctx, |ui| {
                     ui.set_width(420.0);
                     ui.label(RichText::new(title).font(font_bold(16.0)));
                     ui.add_space(6.0);
@@ -1845,128 +1388,6 @@ impl TrackerApp {
                     ui.add_space(10.0);
                     ui.button("OK").clicked()
                 });
-                close = r.inner || r.should_close();
-            }
-            Dialog::ReleaseNotes(version, notes) => {
-                let r = egui::Modal::new(egui::Id::unique("notes")).show(ctx, |ui| {
-                    ui.set_width(460.0);
-                    ui.label(RichText::new(format!("What's new in {version}")).font(font_bold(16.0)));
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        if notes.is_empty() {
-                            ui.label(RichText::new("No notes were written for this release.").color(MUTED));
-                        } else {
-                            ui.label(notes.as_str());
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.button("Close").clicked()
-                });
-                close = r.inner || r.should_close();
-            }
-            Dialog::UpdateFailed(msg) => {
-                let msg = msg.clone();
-                let mut open_page = false;
-                let r = egui::Modal::new(egui::Id::unique("updfail")).show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new("Update didn't complete").font(font_bold(16.0)));
-                    ui.add_space(6.0);
-                    ui.label(msg.as_str());
-                    ui.label(RichText::new("Your current version is untouched.").color(MUTED));
-                    ui.add_space(10.0);
-                    let mut close = false;
-                    ui.horizontal(|ui| {
-                        open_page = ui.button("Open releases page").clicked();
-                        close = ui.button("Close").clicked();
-                    });
-                    close
-                });
-                if open_page {
-                    esi::open_in_browser(&updater::releases_page());
-                }
-                close = r.inner || r.should_close();
-            }
-            Dialog::Preferences => {
-                let mut picked = None;
-                let mut anim_changed = None;
-                let r = egui::Modal::new(egui::Id::unique("prefs")).show(ctx, |ui| {
-                    ui.set_width(560.0);
-                    ui.label(RichText::new("Preferences").font(font_bold(18.0)));
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("APPEARANCE").font(font_bold(11.0)).color(MUTED));
-                    ui.label(RichText::new("Card style: the shape of cards, slots, buttons and panels.").color(MUTED));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        for style in CardStyle::ALL {
-                            if style_tile(ui, style, card_style() == style).clicked() {
-                                picked = Some(style);
-                            }
-                        }
-                    });
-                    ui.add_space(12.0);
-                    let mut anim = animations();
-                    if ui
-                        .checkbox(&mut anim, "Animations")
-                        .on_hover_text(
-                            "Gold sweep on blueprint cards with running jobs, and on group cards \
-                             while one of their blueprints is being ME/TE researched",
-                        )
-                        .changed()
-                    {
-                        anim_changed = Some(anim);
-                    }
-                    ui.add_space(12.0);
-                    let mut close = false;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Saved automatically.").color(MUTED).font(font(12.0)));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            close = shaped_button(ui, "Close", false, 28.0).clicked();
-                        });
-                    });
-                    close
-                });
-                if let Some(style) = picked {
-                    set_card_style(ctx, style);
-                    self.save_settings();
-                }
-                if let Some(on) = anim_changed {
-                    set_animations(on);
-                    self.save_settings();
-                }
-                close = r.inner || r.should_close();
-            }
-            Dialog::About => {
-                let mut open_folder = false;
-                let r = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
-                    ui.set_width(400.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(data::APP_NAME).font(font_bold(18.0)));
-                        ui.label(RichText::new(format!("v{}", data::VERSION)).font(font_bold(14.0)).color(GOLD));
-                    });
-                    ui.label(RichText::new(data::APP_TAGLINE).color(GOLD));
-                    ui.label(RichText::new("by Unanimus").color(MUTED));
-                    ui.add_space(8.0);
-                    ui.label("Industry and blueprint tools for EVE Online.");
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(format!("Data folder: {}", self.dir.display())).color(MUTED).font(font(11.5)));
-                    ui.label(
-                        RichText::new("Game data and images © CCP hf. UI font: Inter (SIL Open Font License).")
-                            .color(MUTED)
-                            .font(font(11.5)),
-                    );
-                    ui.add_space(10.0);
-                    let mut close = false;
-                    ui.horizontal(|ui| {
-                        if ui.button("Open data folder").clicked() {
-                            open_folder = true;
-                        }
-                        close = ui.button("Close").clicked();
-                    });
-                    close
-                });
-                if open_folder {
-                    self.open_data_folder();
-                }
                 close = r.inner || r.should_close();
             }
             Dialog::ConfirmRestore(path) => {
@@ -2011,67 +1432,60 @@ impl TrackerApp {
             self.dialog = Dialog::None;
         }
     }
-
-    fn test_hook(&mut self, ctx: &egui::Context) {
-        let Some(t) = &mut self.test else { return };
-        t.frame += 1;
-        if t.frame == 1 && std::env::var_os("BPO_TEST_LOGIN").is_some() {
-            self.start_login(ctx);
-        }
-        let Some(t) = &mut self.test else { return };
-        if t.frame == 8 {
-            let out = t.out.clone();
-            let done = t.done.clone();
-            let ctx2 = ctx.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
-                let [w, h] = img.size;
-                let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
-                    let _ = buf.save(&out);
-                }
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-                ctx2.request_repaint();
-            })));
-        }
-        if t.done.load(std::sync::atomic::Ordering::SeqCst) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        ctx.request_repaint();
-    }
 }
 
-impl eframe::App for TrackerApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+impl Tool for CollectionTool {
+    fn id(&self) -> &'static str {
+        "collection"
+    }
+
+    fn name(&self) -> &'static str {
+        "Blueprint Collection"
+    }
+
+    fn tagline(&self) -> &'static str {
+        "Track every BPO you own, research and jobs"
+    }
+
+    fn tick(&mut self, sh: &mut Shared) {
+        self.icons.poll(&sh.ctx);
+        if self.seen_rev != sh.rev {
+            self.seen_rev = sh.rev;
+            let entries_changed = !Arc::ptr_eq(&self.entries, &sh.entries);
+            self.entries = sh.entries.clone();
+            self.accounts = sh.accounts.clone();
+            self.details = sh.details.clone();
+            self.jobs = sh.jobs.clone();
+            // A removed character can't stay in the character filter.
+            let names: BTreeSet<&str> = self.accounts.iter().map(|a| a.name.as_str()).collect();
+            if self.f.chars.as_ref().is_some_and(|c| c.iter().any(|n| !names.contains(n.as_str()))) {
+                self.f.chars = None;
+            }
+            if entries_changed {
+                self.refresh_options();
+            }
+            self.refilter_if_needed(true);
+        }
+        self.coll.save_if_due();
+        if self.coll.has_unsaved() {
+            sh.ctx.request_repaint_after(std::time::Duration::from_millis(450));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, sh: &mut Shared) {
         let ctx = ui.ctx().clone();
-        self.icons.poll(&ctx);
-        self.ctx.get_or_insert_with(|| ctx.clone());
-        if !self.started_sync && self.test.is_none() && !self.accounts.is_empty() && !self.entries.is_empty() {
-            self.started_sync = true;
-            self.start_sync(false); // pick up changes since last time
-        }
-        if !self.checked_updates && self.test.is_none() {
-            self.checked_updates = true;
-            self.check_for_updates(false);
-        }
-        self.poll_build();
-        self.poll_esi();
-        self.poll_updates();
-        if matches!(self.dialog, Dialog::None)
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
-        {
-            self.dialog = Dialog::Preferences;
-        }
-        if self.f.inside.is_some() && matches!(self.dialog, Dialog::None) {
-            let back = ctx.input(|i| {
-                i.key_pressed(egui::Key::Escape) || i.pointer.button_pressed(egui::PointerButton::Extra1)
+        if matches!(self.dialog, Dialog::None) {
+            let (esc, mouse_back) = ctx.input(|i| {
+                (i.key_pressed(egui::Key::Escape), i.pointer.button_pressed(egui::PointerButton::Extra1))
             });
-            if back {
+            if self.f.inside.is_some() && (esc || mouse_back) {
                 self.leave_group();
+            } else if mouse_back {
+                sh.requests.push(Request::Home); // at the top level, the mouse back button goes to the hub
             }
         }
         self.refilter_if_needed(false);
 
-        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::right("detail")
             .exact_size(300.0)
             .frame(egui::Frame::new().fill(CHARCOAL).inner_margin(egui::Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, BORDER)))
@@ -2081,533 +1495,123 @@ impl eframe::App for TrackerApp {
         egui::CentralPanel::default_margins()
             .frame(egui::Frame::new().fill(GROUND).inner_margin(egui::Margin { left: 16, right: 8, top: 6, bottom: 0 }))
             .show(ui, |ui| {
-                self.update_banner(ui);
-                self.header_area(ui);
+                sh.update_banner(ui);
+                self.header_area(ui, sh);
                 self.grid(ui);
             });
-        self.dialogs(&ctx);
-
-        self.coll.save_if_due();
-        if self.coll.has_unsaved() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(450));
-        }
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.coll.save();
-        }
-        self.test_hook(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn menu(&mut self, ui: &mut Ui, _sh: &mut Shared) {
+        self.tool_menu(ui);
+    }
+
+    fn summary(&self, sh: &Shared) -> Summary {
+        if sh.entries.is_empty() {
+            return Summary { dial: None, lines: vec![vec![("No game data yet".into(), Tone::Muted)]] };
+        }
+        let (counted, owned, full) = Self::hub_stats(&sh.entries, &self.coll);
+        let frac = |n: usize| if counted > 0 { n as f32 / counted as f32 } else { 0.0 };
+        let now = esi::now_unix();
+        let running = sh.jobs.iter().filter(|j| j.is_running(now)).count();
+        let ready = sh.jobs.iter().filter(|j| j.is_ready(now)).count();
+        let mut lines = vec![
+            vec![(fmt_thousands(owned), Tone::Bold), (format!(" / {} owned", fmt_thousands(counted)), Tone::Muted)],
+            vec![(format!("{} fully researched", fmt_thousands(full)), Tone::Gold)],
+        ];
+        if running + ready > 0 {
+            let mut l = vec![(format!("{running} job{}", if running == 1 { "" } else { "s" }), Tone::Pale)];
+            if ready > 0 {
+                l.push((format!(" · {ready} ready"), Tone::Muted));
+            }
+            lines.push(l);
+        }
+        Summary { dial: Some((frac(owned), frac(full))), lines }
+    }
+
+    fn apply_sync(&mut self, r: &SyncResult) -> Option<String> {
+        let keep: std::collections::HashSet<u32> = r.in_jobs_unlisted.iter().copied().collect();
+        let (added, changed, removed) = self.coll.apply_sync(&r.owned, &keep);
+        self.coll.save();
+        self.refilter_if_needed(true);
+        let mut parts = vec![format!("{added} new"), format!("{changed} updated")];
+        if removed > 0 {
+            parts.push(format!("{removed} no longer owned"));
+        }
+        Some(parts.join(", "))
+    }
+
+    fn modal_open(&self) -> bool {
+        !matches!(self.dialog, Dialog::None)
+    }
+
+    fn store_settings(&self, s: &mut Settings) {
+        s.set("collapsed", self.collapsed.iter().collect::<Vec<_>>());
+        s.set("open_groups", self.open_groups);
+    }
+
+    fn settings_changed(&mut self) -> bool {
+        std::mem::take(&mut self.settings_dirty)
+    }
+
+    fn save(&mut self) {
         self.coll.save();
     }
+
+    fn dialogs(&mut self, ctx: &egui::Context, _sh: &mut Shared) {
+        self.draw_dialogs(ctx);
+    }
 }
 
-// ------------------------------------------------------------------ small widgets
-fn combo(ui: &mut Ui, id: &str, width: f32, value: &mut usize, options: &[&str]) {
-    // Tall enough to show every option without scrolling.
-    egui::ComboBox::from_id_salt(id).width(width).height(500.0).selected_text(options[*value]).show_ui(ui, |ui| {
-        for (i, o) in options.iter().enumerate() {
-            ui.selectable_value(value, i, *o);
+/// 4210 → "4,210".
+fn fmt_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
         }
-    });
-}
-
-/// − value + control. Returns the new value when changed.
-fn stepper(ui: &mut Ui, value: i32, min: i32, max: i32, step: i32, enabled: bool) -> Option<i32> {
-    let mut out = None;
-    ui.add_enabled_ui(enabled, |ui| {
-        ui.horizontal(|ui| {
-            let b = |t: &str| egui::Button::new(RichText::new(t).font(font_bold(14.0))).min_size(vec2(30.0, 26.0));
-            if ui.add_enabled(value > min, b("−")).clicked() {
-                out = Some((value - step).max(min));
-            }
-            let mut v = value;
-            let r = ui.add(egui::DragValue::new(&mut v).range(min..=max).speed(0.1 * step as f64).min_decimals(0));
-            if r.changed() {
-                out = Some(v);
-            }
-            if ui.add_enabled(value < max, b("+")).clicked() {
-                out = Some((value + step).min(max));
-            }
-        });
-    });
+        out.push(c);
+    }
     out
-}
-
-fn elide(p: &egui::Painter, text: &str, font: egui::FontId, max_w: f32) -> String {
-    let w = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
-    if w(text) <= max_w {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let (mut lo, mut hi) = (0, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let s: String = chars[..mid].iter().collect::<String>() + "…";
-        if w(&s) <= max_w { lo = mid } else { hi = mid - 1 }
-    }
-    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
-}
-
-fn now_hhmm() -> String {
-    // Local time isn't in std; UTC matches EVE time, which players know well.
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("{:02}:{:02} EVE", (secs / 3600) % 24, (secs / 60) % 60)
-}
-
-/// A soft diagonal band of light that sweeps across a card while one of its jobs is running.
-/// Divider line with a short gold lead-in, as under group headers. `y` is the line's top.
-fn paint_divider(p: &egui::Painter, left: f32, right: f32, y: f32) {
-    let style = card_style();
-    if style == CardStyle::Machined {
-        let mut x = left;
-        while x < right {
-            p.rect_filled(Rect::from_min_max(pos2(x, y), pos2((x + 8.0).min(right), y + 1.0)), 0, BORDER);
-            x += 12.0;
-        }
-    } else {
-        p.rect_filled(Rect::from_min_size(pos2(left, y), vec2(right - left, 1.0)), 0, BORDER);
-    }
-    if style.industrial() {
-        // lead-in with an angled end
-        let pts = vec![pos2(left, y - 1.0), pos2(left + 36.0, y - 1.0), pos2(left + 33.0, y + 2.0), pos2(left, y + 2.0)];
-        p.add(egui::Shape::convex_polygon(pts, GOLD, Stroke::NONE));
-    } else {
-        p.rect_filled(Rect::from_min_size(pos2(left, y - 1.0), vec2(36.0, 3.0)), 1, GOLD);
-    }
-}
-
-/// Legend marker: a dot, or a small diamond in the industrial styles.
-fn paint_marker(p: &egui::Painter, c: Pos2, color: Color32) {
-    if card_style().industrial() {
-        let d = 4.2;
-        p.add(egui::Shape::convex_polygon(
-            vec![c + vec2(0.0, -d), c + vec2(d, 0.0), c + vec2(0.0, d), c + vec2(-d, 0.0)],
-            color,
-            Stroke::NONE,
-        ));
-    } else {
-        p.circle_filled(c, 4.0, color);
-    }
-}
-
-/// One choice in Preferences › Card style: a small preview drawn in that style, and its name.
-fn style_tile(ui: &mut Ui, style: CardStyle, selected: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(128.0, 112.0), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let p = ui.painter();
-    let pv = Rect::from_min_size(rect.min, vec2(rect.width(), 76.0));
-    let border = if selected {
-        Stroke::new(2.0, GOLD)
-    } else if resp.hovered() {
-        Stroke::new(1.0, Color32::from_rgb(0x5a, 0x53, 0x4c))
-    } else {
-        Stroke::new(1.0, BORDER)
-    };
-    shape_fill_as(style, p, pv, 8.0, 8.0, CHARCOAL);
-    shape_stroke_as(style, p, pv, 8.0, 8.0, border);
-    let mini = Rect::from_center_size(pv.center(), vec2(84.0, 44.0));
-    shape_fill_as(style, p, mini, 8.0, 8.0, CARD_OWNED);
-    shape_stroke_as(style, p, mini, 8.0, 8.0, Stroke::new(1.2, pale_gold_a(130)));
-    p.text(pos2(rect.center().x, pv.bottom() + 14.0), Align2::CENTER_CENTER, style.label(), font_bold(13.0), if selected { GOLD } else { TEXT });
-    p.text(pos2(rect.center().x, pv.bottom() + 30.0), Align2::CENTER_CENTER, style.blurb(), font(11.5), MUTED);
-    resp
-}
-
-/// A toolbar/tab button drawn in the current card style. `on` = selected (gold).
-fn shaped_button(ui: &mut Ui, label: &str, on: bool, height: f32) -> egui::Response {
-    let color = if on { GROUND } else { TEXT };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), if on { font_bold(13.5) } else { font(13.5) }, color);
-    let size = vec2(galley.size().x + 22.0, height.max(galley.size().y + 10.0));
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let border = if on {
-        GOLD
-    } else if resp.hovered() {
-        GOLD_PALE
-    } else {
-        BORDER
-    };
-    shape(ui.painter(), rect, 6.0, CUT_SMALL, if on { GOLD } else { CHARCOAL }, Stroke::new(1.0, border));
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-const DIAL_R: f32 = 30.0;
-const DIAL_INNER_R: f32 = 21.0;
-
-/// Progress dial: outer ring = owned (pale gold), inner ring = fully researched (gold), % owned in the middle.
-fn paint_dial(p: &egui::Painter, c: Pos2, owned: f32, full: f32, complete: bool) {
-    p.circle_stroke(c, DIAL_R, Stroke::new(6.0, SLOT));
-    paint_arc(p, c, DIAL_R, owned, Stroke::new(6.0, GOLD_PALE));
-    p.circle_stroke(c, DIAL_INNER_R, Stroke::new(4.0, SLOT));
-    paint_arc(p, c, DIAL_INNER_R, full, Stroke::new(4.0, GOLD));
-    let pct = (owned * 100.0).floor() as u32;
-    p.text(c, Align2::CENTER_CENTER, format!("{pct}%"), font_bold(11.5), if complete { GOLD } else { TEXT });
-}
-
-/// "X / Y owned" and "N researched", each with a dot in its dial colour. `at` is the first line's left middle.
-fn paint_legend(p: &egui::Painter, at: Pos2, owned: usize, total: usize, full: usize) {
-    for (dy, color, text) in [
-        (0.0, GOLD_PALE, format!("{owned} / {total} owned")),
-        (18.0, GOLD, format!("{full} researched")),
-    ] {
-        paint_marker(p, at + vec2(4.0, dy), color);
-        p.text(at + vec2(14.0, dy), Align2::LEFT_CENTER, text, font_bold(12.0), MUTED);
-    }
-}
-
-/// A clockwise arc starting at 12 o'clock covering `frac` of a full circle.
-fn paint_arc(p: &egui::Painter, c: Pos2, r: f32, frac: f32, stroke: Stroke) {
-    let frac = frac.clamp(0.0, 1.0);
-    if frac <= 0.0 {
-        return;
-    }
-    if frac >= 1.0 {
-        p.circle_stroke(c, r, stroke);
-        return;
-    }
-    let n = ((96.0 * frac).ceil() as usize).max(2);
-    let a0 = -std::f32::consts::FRAC_PI_2;
-    let pts: Vec<Pos2> = (0..=n)
-        .map(|k| {
-            let a = a0 + std::f32::consts::TAU * frac * k as f32 / n as f32;
-            c + vec2(a.cos(), a.sin()) * r
-        })
-        .collect();
-    p.add(egui::Shape::line(pts, stroke));
-}
-
-fn paint_sweep(p: &egui::Painter, rect: Rect, t: f32) {
-    let band = 140.0;
-    let skew = 70.0;
-    let travel = rect.width() + band + skew * 2.0;
-    let x0 = rect.left() - band - skew + (t * 110.0) % (travel + 160.0); // pause a beat between passes
-    let (top, bot) = (rect.top(), rect.bottom());
-    let clear = Color32::TRANSPARENT;
-    let glow = Color32::from_rgba_unmultiplied(0xFF, 0xD2, 0x7A, 26);
-    let mut mesh = egui::Mesh::default();
-    let pts = [
-        (pos2(x0 + skew, top), clear),
-        (pos2(x0, bot), clear),
-        (pos2(x0 + band / 2.0 + skew, top), glow),
-        (pos2(x0 + band / 2.0, bot), glow),
-        (pos2(x0 + band + skew, top), clear),
-        (pos2(x0 + band, bot), clear),
-    ];
-    for (pos, color) in pts {
-        mesh.colored_vertex(pos, color);
-    }
-    mesh.add_triangle(0, 1, 3);
-    mesh.add_triangle(0, 3, 2);
-    mesh.add_triangle(2, 3, 5);
-    mesh.add_triangle(2, 5, 4);
-    p.add(egui::Shape::mesh(mesh));
-}
-
-// ------------------------------------------------------------------ industry motifs
-/// A faint shape in a card's bottom-right corner showing what kind of job is running.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Motif {
-    /// Manufacturing or a reaction: a cog turning clockwise.
-    Cog,
-    /// Copying: a dashed outer ring clockwise and a segmented inner ring anticlockwise.
-    Rings,
-    /// Research: a ring of chevrons pointing the way they travel. ME clockwise, TE anticlockwise.
-    Chevrons { clockwise: bool },
-}
-
-/// Radius of the motif. It's centred on the card's corner, so three quarters sit off the card.
-const MOTIF_R: f32 = 80.0;
-/// About 10% opacity.
-const MOTIF_ALPHA: u8 = 26;
-const MOTIF_TURN_SECS: f32 = 20.0;
-
-/// Paints `motif` centred on `rect`'s bottom-right corner, turned for time `t` (seconds; 0 = still).
-fn paint_motif(p: &egui::Painter, rect: Rect, motif: Motif, t: f32) {
-    p.add(egui::Shape::mesh(motif_mesh(card_style(), rect, motif, t)));
-}
-
-fn motif_mesh(style: CardStyle, rect: Rect, motif: Motif, t: f32) -> egui::Mesh {
-    let mut m = MotifMesh::new(style, rect, pale_gold_a(MOTIF_ALPHA));
-    build_motif(&mut m, motif, t);
-    m.mesh
-}
-
-fn build_motif(m: &mut MotifMesh, motif: Motif, t: f32) {
-    let rot = t / MOTIF_TURN_SECS * std::f32::consts::TAU;
-    let u = MOTIF_R / 100.0; // shapes are designed on a radius of 100, as in the mockup
-    match motif {
-        Motif::Cog => {
-            let (tip, root, rim, hub, hole) = (96.0 * u, 80.0 * u, 58.0 * u, 22.0 * u, 10.0 * u);
-            let teeth = 14;
-            let pitch = std::f32::consts::TAU / teeth as f32;
-            let w = pitch / 2.0;
-            for i in 0..teeth {
-                let a = rot + i as f32 * pitch;
-                m.poly(&[
-                    m.at(root, a - w * 0.62),
-                    m.at(tip, a - w * 0.40),
-                    m.at(tip, a + w * 0.40),
-                    m.at(root, a + w * 0.62),
-                ]);
-            }
-            m.ring(rim, root, 0.0, std::f32::consts::TAU);
-            m.ring(hole, hub, 0.0, std::f32::consts::TAU);
-            for i in 0..6 {
-                let a = rot + (i as f32 + 0.5) * std::f32::consts::FRAC_PI_3;
-                let (c, dir) = (m.centre, Vec2::angled(a));
-                let n = dir.rot90() * 7.0 * u; // half the spoke's width
-                m.poly(&[c + dir * hub + n, c + dir * rim + n, c + dir * rim - n, c + dir * hub - n]);
-            }
-        }
-        Motif::Rings => {
-            // outer: 16 dashes, each ~65% of its share of the circle
-            let step = std::f32::consts::TAU / 16.0;
-            for i in 0..16 {
-                let a = rot + i as f32 * step;
-                m.ring(81.0 * u, 91.0 * u, a, a + step * 22.0 / 34.0);
-            }
-            // inner: 8 segments of 33° every 45°, turning the other way
-            for i in 0..8 {
-                let a = -rot + (i as f32 * 45.0 + 6.0).to_radians();
-                m.ring(50.0 * u, 62.0 * u, a, a + 33f32.to_radians());
-            }
-            m.ring(0.0, 24.0 * u, 0.0, std::f32::consts::TAU);
-        }
-        Motif::Chevrons { clockwise } => {
-            // 20 chevrons on a track of radius 76. Each is a V drawn with a 7-wide line: its
-            // point leads in the direction of travel. Built as two arms meeting at a mitre.
-            let dir = if clockwise { 1.0 } else { -1.0 };
-            let (track, across, along, half_w) = (76.0, 9.9, 7.56, 3.5);
-            let spine = [vec2(-across, -along), vec2(0.0, along), vec2(across, -along)]; // (radial, tangential)
-            let normal = |a: Vec2, b: Vec2| (b - a).normalized().rot90();
-            let (n1, n2) = (normal(spine[0], spine[1]), normal(spine[1], spine[2]));
-            let miter = |side: f32| {
-                line_intersection(spine[0] + n1 * side, spine[1] - spine[0], spine[2] + n2 * side, spine[1] - spine[2])
-            };
-            let (mp, mn) = (miter(half_w), miter(-half_w));
-            let arms = [
-                [spine[0] + n1 * half_w, mp, mn, spine[0] - n1 * half_w],
-                [mp, spine[2] + n2 * half_w, spine[2] - n2 * half_w, mn],
-            ];
-            let n = 20;
-            for i in 0..n {
-                let a = dir * rot + i as f32 * std::f32::consts::TAU / n as f32;
-                let radial = Vec2::angled(a);
-                // Clockwise on screen (y down) is (−y, x). egui's rot90 goes the other way.
-                let tangent = vec2(-radial.y, radial.x) * dir;
-                let c = m.centre;
-                let to_screen = |v: Vec2| c + radial * ((track + v.x) * u) + tangent * (v.y * u);
-                for arm in &arms {
-                    let quad = arm.map(to_screen);
-                    m.poly(&quad);
-                }
-            }
-        }
-    }
-}
-
-/// Where the line through `p` along `d` meets the line through `q` along `e` (not parallel).
-fn line_intersection(p: Vec2, d: Vec2, q: Vec2, e: Vec2) -> Vec2 {
-    let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
-    p + d * (cross(q - p, e) / cross(d, e))
-}
-
-/// Builds a motif from convex pieces that never overlap (so the fade is even), clipped to the
-/// card's shape. egui only clips to rectangles, and the bottom-right corner is cut or rounded.
-struct MotifMesh {
-    mesh: egui::Mesh,
-    centre: Pos2,
-    color: Color32,
-    /// Keep points where `n · p <= d`.
-    planes: [(Vec2, f32); 5],
-}
-
-impl MotifMesh {
-    fn new(style: CardStyle, rect: Rect, color: Color32) -> Self {
-        let r = rect.shrink(1.0);
-        let cut = corner_cut(style);
-        Self {
-            mesh: egui::Mesh::default(),
-            centre: rect.right_bottom(),
-            color,
-            planes: [
-                (vec2(-1.0, 0.0), -r.left()),
-                (vec2(1.0, 0.0), r.right()),
-                (vec2(0.0, -1.0), -r.top()),
-                (vec2(0.0, 1.0), r.bottom()),
-                (vec2(1.0, 1.0), rect.right() + rect.bottom() - cut),
-            ],
-        }
-    }
-
-    fn at(&self, radius: f32, angle: f32) -> Pos2 {
-        self.centre + Vec2::angled(angle) * radius
-    }
-
-    /// An annular sector from `r0` to `r1`, between angles `a0` and `a1` (radians, clockwise on screen).
-    fn ring(&mut self, r0: f32, r1: f32, a0: f32, a1: f32) {
-        let steps = ((a1 - a0).abs() / 6f32.to_radians()).ceil().max(1.0) as usize;
-        for i in 0..steps {
-            let (a, b) = (a0 + (a1 - a0) * i as f32 / steps as f32, a0 + (a1 - a0) * (i + 1) as f32 / steps as f32);
-            self.poly(&[self.at(r0, a), self.at(r1, a), self.at(r1, b), self.at(r0, b)]);
-        }
-    }
-
-    /// Adds a convex polygon, clipped to the card.
-    fn poly(&mut self, pts: &[Pos2]) {
-        let clipped = clip_convex(pts, &self.planes);
-        if clipped.len() < 3 {
-            return;
-        }
-        let base = self.mesh.vertices.len() as u32;
-        for p in &clipped {
-            self.mesh.colored_vertex(*p, self.color);
-        }
-        for i in 1..clipped.len() as u32 - 1 {
-            self.mesh.add_triangle(base, base + i, base + i + 1);
-        }
-    }
-}
-
-/// How far the card's bottom-right corner line, x + y = right + bottom − cut, sits in from the
-/// corner: the 45° edge in the industrial styles, and for Rounded the tangent at the middle of the
-/// 10 px arc (anything past it is under 1 px).
-fn corner_cut(style: CardStyle) -> f32 {
-    if style == CardStyle::Rounded { 10.0 * (2.0 - std::f32::consts::SQRT_2) } else { CUT }
-}
-
-/// Sutherland–Hodgman: clips a convex polygon to the half-planes `n · p <= d`.
-fn clip_convex(pts: &[Pos2], planes: &[(Vec2, f32)]) -> Vec<Pos2> {
-    let mut poly = pts.to_vec();
-    for &(n, d) in planes {
-        if poly.is_empty() {
-            break;
-        }
-        let side = |p: Pos2| n.dot(p.to_vec2()) - d;
-        let mut out = Vec::with_capacity(poly.len() + 1);
-        for i in 0..poly.len() {
-            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-            let (sa, sb) = (side(a), side(b));
-            if sa <= 0.0 {
-                out.push(a);
-            }
-            if (sa <= 0.0) != (sb <= 0.0) {
-                out.push(a + (b - a) * (sa / (sa - sb)));
-            }
-        }
-        poly = out;
-    }
-    poly
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL_MOTIFS: [Motif; 4] =
-        [Motif::Cog, Motif::Rings, Motif::Chevrons { clockwise: true }, Motif::Chevrons { clockwise: false }];
-
-    fn card_rect() -> Rect {
-        Rect::from_min_size(pos2(40.0, 60.0), vec2(CARD_W, CARD_H))
+    fn entry(id: u32, tech: &str, market: bool) -> Entry {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": format!("BP {id}"), "product_id": id + 1000, "tech": tech, "market": market,
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn clip_keeps_inside_and_cuts_across() {
-        let sq = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 10.0), pos2(0.0, 10.0)];
-        // x <= 5 halves it
-        let half = clip_convex(&sq, &[(vec2(1.0, 0.0), 5.0)]);
-        assert_eq!(half.len(), 4);
-        assert!(half.iter().all(|p| p.x <= 5.0 + 1e-4));
-        // entirely outside
-        assert!(clip_convex(&sq, &[(vec2(1.0, 0.0), -1.0)]).is_empty());
-        // entirely inside: unchanged
-        assert_eq!(clip_convex(&sq, &[(vec2(1.0, 0.0), 20.0)]), sq.to_vec());
+    fn hub_stats_follow_the_fixed_rules() {
+        let dir = std::env::temp_dir().join(format!("slipway-hub-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.join("c.json"));
+        let mut c = Collection::load(dir.join("c.json"));
+        let entries = vec![
+            entry(1, "Tech I", true),     // counted, owned + fully researched
+            entry(2, "Tech I", true),     // counted, missing
+            entry(3, "Tech II", true),    // unobtainable and missing: left out
+            entry(4, "Faction", true),    // unobtainable but owned: counted
+            entry(5, "Tech I", false),    // not on the market: left out, even if owned
+            entry(6, "Tech I", true),     // ignored: left out
+        ];
+        c.edit(1, Edit::MaxResearch);
+        c.edit(4, Edit::Owned(true));
+        c.edit(5, Edit::Owned(true));
+        c.edit(6, Edit::Ignored(true));
+        assert_eq!(CollectionTool::hub_stats(&entries, &c), (3, 2, 1));
     }
 
     #[test]
-    fn motifs_stay_inside_the_card_shape() {
-        let rect = card_rect();
-        let r = rect.shrink(1.0);
-        for style in CardStyle::ALL {
-            let cut = corner_cut(style);
-            for motif in ALL_MOTIFS {
-                for t in [0.0, 3.3, 7.9, 14.2] {
-                    let mesh = motif_mesh(style, rect, motif, t);
-                    assert!(mesh.indices.len() >= 30, "{motif:?} in {style:?} drew almost nothing");
-                    assert_eq!(mesh.indices.len() % 3, 0);
-                    for v in &mesh.vertices {
-                        let p = v.pos;
-                        let e = 1e-3;
-                        assert!(p.x >= r.left() - e && p.x <= r.right() + e && p.y >= r.top() - e && p.y <= r.bottom() + e);
-                        assert!(p.x + p.y <= rect.right() + rect.bottom() - cut + e, "{motif:?} pokes past the corner in {style:?}");
-                        // only the corner quarter of the card is ever touched
-                        assert!(p.x >= rect.right() - MOTIF_R - e && p.y >= rect.bottom() - MOTIF_R - e);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn motifs_turn_over_time() {
-        let rect = card_rect();
-        for motif in ALL_MOTIFS {
-            let a: Vec<Pos2> = motif_mesh(CardStyle::Chamfered, rect, motif, 0.0).vertices.iter().map(|v| v.pos).collect();
-            let b: Vec<Pos2> = motif_mesh(CardStyle::Chamfered, rect, motif, 1.0).vertices.iter().map(|v| v.pos).collect();
-            assert_ne!(a, b, "{motif:?} didn't move");
-            // a full turn comes back to the start
-            let c: Vec<Pos2> = motif_mesh(CardStyle::Chamfered, rect, motif, MOTIF_TURN_SECS).vertices.iter().map(|v| v.pos).collect();
-            assert_eq!(a.len(), c.len());
-            assert!(a.iter().zip(&c).all(|(p, q)| (*p - *q).length() < 0.05));
-        }
-    }
-
-    /// Average angle each vertex moves around the centre between two times (unclipped, so the
-    /// vertices line up). Positive = clockwise on screen.
-    fn mean_turn(motif: Motif, t0: f32, t1: f32) -> f32 {
-        let build = |t| {
-            let mut m = MotifMesh::new(CardStyle::Chamfered, card_rect(), Color32::WHITE);
-            m.planes = [(Vec2::ZERO, 1.0); 5]; // no clipping
-            build_motif(&mut m, motif, t);
-            m
-        };
-        let (a, b) = (build(t0), build(t1));
-        assert_eq!(a.mesh.vertices.len(), b.mesh.vertices.len());
-        let angle = |p: Pos2| (p - a.centre).angle();
-        let mut sum = 0.0;
-        for (va, vb) in a.mesh.vertices.iter().zip(&b.mesh.vertices) {
-            let mut d = angle(vb.pos) - angle(va.pos);
-            d = (d + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            sum += d;
-        }
-        sum / a.mesh.vertices.len() as f32
-    }
-
-    #[test]
-    fn research_directions() {
-        let me = mean_turn(Motif::Chevrons { clockwise: true }, 0.0, 0.5);
-        let te = mean_turn(Motif::Chevrons { clockwise: false }, 0.0, 0.5);
-        let expected = 0.5 / MOTIF_TURN_SECS * std::f32::consts::TAU;
-        assert!((me - expected).abs() < 1e-3, "ME should turn clockwise: {me}");
-        assert!((te + expected).abs() < 1e-3, "TE should turn anticlockwise: {te}");
-        assert!(mean_turn(Motif::Cog, 0.0, 0.5) > 0.0);
-    }
-
-    #[test]
-    fn chevrons_point_the_way_they_travel() {
-        // Unclipped, one chevron's tip (the vertex furthest along its direction of travel)
-        // should sit ahead of its tail ends, measured clockwise for ME and anticlockwise for TE.
-        for (clockwise, sign) in [(true, 1.0), (false, -1.0)] {
-            let mut m = MotifMesh::new(CardStyle::Chamfered, card_rect(), Color32::WHITE);
-            m.planes = [(Vec2::ZERO, 1.0); 5];
-            build_motif(&mut m, Motif::Chevrons { clockwise }, 0.0);
-            // first chevron = first 8 vertices (two quads), centred on angle 0 (pointing right)
-            let first: Vec<Pos2> = m.mesh.vertices[..8].iter().map(|v| v.pos).collect();
-            let along = |p: &Pos2| (p.y - m.centre.y) * sign; // at angle 0, travel is ±y
-            let tip = first.iter().map(along).fold(f32::MIN, f32::max);
-            let tails = along(&first[0]).max(along(&first[3]));
-            assert!(tip > tails + 5.0, "chevron doesn't lead (clockwise={clockwise})");
-        }
+    fn thousands() {
+        assert_eq!(fmt_thousands(0), "0");
+        assert_eq!(fmt_thousands(999), "999");
+        assert_eq!(fmt_thousands(4210), "4,210");
+        assert_eq!(fmt_thousands(1234567), "1,234,567");
     }
 }

@@ -24,7 +24,22 @@ The exe ends up at `target/release/slipway.exe`.
 Click **Download**. The app fetches EVE's official Static Data Export (about 100 MB, one-off)
 and keeps only the blueprint list. Repeat via *File › Download / update game data* after big patches.
 
-## Using it
+## The hub
+Slipway is a set of tools behind a home screen. The hub shows a tile per tool: **Blueprint Collection**
+(with your owned / fully researched dial and running jobs) and, coming later, **Industry Planner**,
+**Planetary Interaction** and **Fleet Planner**. Below the tiles are your EVE characters, which every tool
+shares. Click a tile to open the tool.
+
+Slipway reopens the tool you used last. To get back to the hub, click **⌂ Slipway** at the top left,
+press **Ctrl+H**, use **File › Home**, or press the mouse back button (inside an open group it leaves the
+group first). Each tool has its own menu after *File*, *Characters* and *Help*, e.g. **Blueprint Collection ›
+Export collection to CSV…**.
+
+The hub's numbers for Blueprint Collection always use the same rules, whatever the tool's filters are set
+to: market-listed blueprints only, unobtainable tiers only if you own them, ignored ones left out, all
+categories and all characters.
+
+## Using Blueprint Collection
 Each card is one blueprint and has three slots:
 - **BPO**: click to mark owned or missing. A badge shows quantity when you own more than one.
 - **ME**: click for +1 (max 10). Shift-click for −1.
@@ -45,11 +60,11 @@ with **Expand all / Collapse all**; expanded groups are remembered between sessi
 **File › Preferences…** (Ctrl+,) sets the card style: Rounded, Chamfered (default), Clipped or Machined.
 Ship groups follow the in-game ship tree (frigates → destroyers → cruisers → battlecruisers →
 battleships → capitals → industrial). Other groups are alphabetical. The ship order is a
-hand-made list in `src/data.rs` (`SHIP_TREE_ORDER`), because the game data doesn't include the tree layout.
+hand-made list in `src/core/gamedata.rs` (`SHIP_TREE_ORDER`), because the game data doesn't include the tree layout.
 
 Outside ships and reactions, groups are sections of the in-game market tree, so related item groups share
 one header (e.g. light, heavy, auto-targeting and assault missiles all sit under **Missiles**). Each card
-still shows its own item group. Very broad market sections (`SPLIT_SECTIONS` in `src/data.rs`: Turrets &
+still shows its own item group. Very broad market sections (`SPLIT_SECTIONS` in `src/core/gamedata.rs`: Turrets &
 Launchers, Rigs, Components) are split one level deeper.
 
 **Ignore** removes a blueprint from your completion count, for example BPC-only items
@@ -99,7 +114,7 @@ Saved automatically in `%APPDATA%\Slipway\`: `collection.json` (your progress), 
 (EVE logins, synced originals and industry jobs) and `icons\` (image cache from images.evetech.net). If you used the app before the rename, the old
 `%APPDATA%\EVE BPO Tracker\` folder is moved here on first run, so existing progress carries over
 (including from the earlier Python version).
-Use *File › Back up collection* occasionally. *Export to CSV* gives you a spreadsheet.
+Use *Blueprint Collection › Back up collection* occasionally. *Export collection to CSV* gives you a spreadsheet.
 
 ## Notes
 - "Not on market" means the blueprint type has no market group in the SDE. That's usually faction,
@@ -108,12 +123,20 @@ Use *File › Back up collection* occasionally. *Export to CSV* gives you a spre
 - The UI font is Inter, under the SIL Open Font License (`assets/fonts/OFL.txt`).
 
 ## Project layout
-- `src/data.rs`: blueprint list builder, collection state, CSV export
-- `src/esi.rs`: EVE login (SSO with PKCE) and blueprint sync
-- `src/icons.rs`: background image loading and disk cache
-- `src/updater.rs`: in-app updates from GitHub releases
-- `src/app.rs`: the window (tabs, filters, card grid, detail panel)
-- `src/theme.rs`: Solus colours and fonts
+- `src/shell/`: the window around the tools: menus, shared dialogs, EVE sync, updates
+  - `hub.rs`: the hub screen (tool tiles and characters)
+- `src/core/`: shared by every tool
+  - `gamedata.rs`: blueprint list builder (from the SDE), app constants, data folder
+  - `esi.rs`: EVE login (SSO with PKCE) and blueprint sync
+  - `shared.rs`: the state every tool sees (game data, characters, jobs, settings, updates)
+  - `settings.rs`: `settings.json`, shared by the shell and the tools
+  - `icons.rs`: background image loading and disk cache
+  - `updater.rs`: in-app updates from GitHub releases
+  - `instance.rs`: keeps Slipway to one running copy
+  - `theme.rs`, `widgets.rs`: Solus colours and fonts, card shapes, shared widgets
+- `src/tools/`: one folder per tool; `mod.rs` has the `Tool` interface and the planned tools
+  - `collection/`: Blueprint Collection (card grid, filters, detail panel), `store.rs` (your collection,
+    CSV export) and `motifs.rs` (card animations)
 
 ## License
 The code is released under the [MIT License](LICENSE). Copyright © 2026 Unanimus.

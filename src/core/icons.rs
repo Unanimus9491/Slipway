@@ -1,7 +1,7 @@
 //! Item images from EVE's image server, loaded on background threads and cached on disk.
 //! Cache file names match the Python version, so an existing icon cache is reused.
 
-use crate::data::{Entry, USER_AGENT};
+use crate::core::gamedata::{Entry, USER_AGENT};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::io::Read;

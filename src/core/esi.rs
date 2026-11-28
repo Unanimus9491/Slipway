@@ -2,7 +2,7 @@
 //!
 //! Characters and their refresh tokens are stored in `accounts.json` in the data folder.
 
-use crate::data::{USER_AGENT, atomic_write};
+use crate::core::gamedata::{USER_AGENT, atomic_write};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};

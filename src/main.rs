@@ -1,14 +1,11 @@
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-mod data;
-mod esi;
-mod icons;
-mod instance;
-mod theme;
-mod updater;
+mod core;
+mod shell;
+mod tools;
 
+use crate::core::{gamedata as data, instance, theme, updater};
 use eframe::egui;
 use std::sync::Arc;
 
@@ -52,7 +49,7 @@ fn main() -> eframe::Result {
             if let Some(p) = primary {
                 p.listen(cc);
             }
-            Ok(Box::new(app::TrackerApp::new(cc.egui_ctx.clone())))
+            Ok(Box::new(shell::SlipwayApp::new(cc.egui_ctx.clone())))
         }),
     )
 }

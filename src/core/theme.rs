@@ -40,11 +40,11 @@ pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "inter".into(),
-        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.otf"))),
+        Arc::new(FontData::from_static(include_bytes!("../../assets/fonts/Inter-Regular.otf"))),
     );
     fonts.font_data.insert(
         "inter-bold".into(),
-        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Inter-Bold.otf"))),
+        Arc::new(FontData::from_static(include_bytes!("../../assets/fonts/Inter-Bold.otf"))),
     );
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "inter".into());

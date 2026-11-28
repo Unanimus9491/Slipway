@@ -5,7 +5,7 @@
 //! renamed, so the running copy is moved aside, the new one put in its place, and the app restarts.
 //! The old copy is removed on the next start.
 
-use crate::data::{USER_AGENT, VERSION};
+use crate::core::gamedata::{USER_AGENT, VERSION};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -257,7 +257,7 @@ pub fn clean_up_old() {
 /// The flag makes the new copy wait for this one to close instead of handing off to it.
 pub fn relaunch(exe: &Path) -> Result<(), String> {
     std::process::Command::new(exe)
-        .arg(crate::instance::AFTER_UPDATE_ARG)
+        .arg(crate::core::instance::AFTER_UPDATE_ARG)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Couldn't restart the app: {e}"))
