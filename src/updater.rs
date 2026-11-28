@@ -254,8 +254,13 @@ pub fn clean_up_old() {
 }
 
 /// Start the freshly installed exe. The caller then closes this one.
+/// The flag makes the new copy wait for this one to close instead of handing off to it.
 pub fn relaunch(exe: &Path) -> Result<(), String> {
-    std::process::Command::new(exe).spawn().map(|_| ()).map_err(|e| format!("Couldn't restart the app: {e}"))
+    std::process::Command::new(exe)
+        .arg(crate::instance::AFTER_UPDATE_ARG)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't restart the app: {e}"))
 }
 
 #[cfg(test)]

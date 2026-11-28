@@ -2685,17 +2685,19 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slipway"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "base64",
  "eframe",
  "getrandom 0.4.3",
  "image",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
  "sha2",
  "ureq",
+ "windows-sys 0.61.2",
  "winresource",
  "zip",
 ]
