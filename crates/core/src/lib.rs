@@ -1,0 +1,15 @@
+//! Shared by the Slipway app and every tool: game data, EVE characters, settings, theme,
+//! updates, shared widgets, and the [`tool::Tool`] interface.
+
+pub mod changelog;
+pub mod esi;
+pub mod gamedata;
+pub mod icons;
+pub mod instance;
+pub mod recipes;
+pub mod settings;
+pub mod shared;
+pub mod theme;
+pub mod tool;
+pub mod updater;
+pub mod widgets;

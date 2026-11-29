@@ -1,11 +1,9 @@
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod core;
 mod shell;
-mod tools;
 
-use crate::core::{gamedata as data, instance, theme, updater};
+use slipway_core::{gamedata as data, instance, theme, updater};
 use eframe::egui;
 use std::sync::Arc;
 

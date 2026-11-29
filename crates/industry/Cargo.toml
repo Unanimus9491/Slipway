@@ -1,0 +1,13 @@
+[package]
+name = "slipway-industry"
+description = "Industry Planner, a Slipway tool: build chains down to raw materials, with saved plans."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+slipway-core.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true

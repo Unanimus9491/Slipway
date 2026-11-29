@@ -31,8 +31,24 @@ jobs:
           name: Slipway
           path: Slipway.exe
 
+      - name: Release notes from CHANGELOG.md (version tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          $notes = @(); $inSection = $false
+          foreach ($line in Get-Content CHANGELOG.md) {
+            if ($line -match '^## ') {
+              $inSection = $line -match "^## v?$([regex]::Escape($version))(\s|$)"
+              continue
+            }
+            if ($inSection) { $notes += $line }
+          }
+          ($notes -join "`n").Trim() | Set-Content -Encoding utf8 release_notes.md
+
       - name: Attach to release (version tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: Slipway.exe
+          body_path: release_notes.md

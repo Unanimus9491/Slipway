@@ -196,3 +196,25 @@ pub fn home_button(ui: &mut Ui) -> egui::Response {
     p.galley(pos2(rect.left() + 31.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
+
+/// Release notes: lines starting "- " become bullets with wrapped, indented text.
+pub fn notes_ui(ui: &mut Ui, notes: &str) {
+    if notes.trim().is_empty() {
+        ui.label(RichText::new("No notes were written for this release.").color(MUTED));
+        return;
+    }
+    ui.spacing_mut().item_spacing.y = 6.0;
+    for line in notes.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            Some(item) => {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("•").color(GOLD_PALE));
+                    ui.add(egui::Label::new(item).wrap());
+                });
+            }
+            None => {
+                ui.add(egui::Label::new(line).wrap());
+            }
+        }
+    }
+}

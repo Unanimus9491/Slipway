@@ -1,0 +1,14 @@
+[package]
+name = "slipway-collection"
+description = "Blueprint Collection, a Slipway tool: track every BPO you own, research and jobs."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+slipway-core.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true

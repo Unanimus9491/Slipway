@@ -1,0 +1,23 @@
+[package]
+name = "slipway-core"
+description = "Shared by Slipway and its tools: game data, EVE characters, settings, theme, updates, the Tool interface."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+eframe.workspace = true
+getrandom.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+zip.workspace = true
+
+[target."cfg(windows)".dependencies]
+# Bringing the open window to the front when the app is launched again (instance.rs).
+raw-window-handle.workspace = true
+windows-sys.workspace = true

@@ -3,14 +3,15 @@
 
 mod hub;
 
-use crate::core::esi;
-use crate::core::gamedata::{self as data, Progress};
-use crate::core::shared::{Request, Shared};
-use crate::core::theme::*;
-use crate::core::updater;
-use crate::core::widgets::*;
-use crate::tools::Tool;
-use crate::tools::collection::CollectionTool;
+use slipway_core::{changelog, esi};
+use slipway_core::gamedata::{self as data, Progress};
+use slipway_core::shared::{Request, Shared};
+use slipway_core::theme::*;
+use slipway_core::updater;
+use slipway_core::widgets::*;
+use slipway_collection::CollectionTool;
+use slipway_industry::IndustryTool;
+use slipway_core::tool::Tool;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +29,8 @@ enum Dialog {
     Message { title: String, body: String },
     About,
     ReleaseNotes(String, String),
+    /// Help › What's new: this version's notes, with earlier versions below.
+    WhatsNew,
     UpdateFailed(String),
 }
 
@@ -59,7 +62,7 @@ impl SlipwayApp {
             .and_then(|k| CardStyle::from_key(&k))
             .unwrap_or(CardStyle::Chamfered);
         set_card_style(&ctx, style);
-        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CollectionTool::new(&sh))];
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CollectionTool::new(&sh)), Box::new(IndustryTool::new(&sh))];
         let dialog = if sh.entries.is_empty() {
             Dialog::FirstRun
         } else if sh.entries.iter().all(|e| e.market_path.is_empty()) {
@@ -90,7 +93,12 @@ impl SlipwayApp {
             test: None,
         };
         if let Some(out) = std::env::var_os("BPO_SCREENSHOT") {
-            screen = if std::env::var("BPO_TEST_SCREEN").as_deref() == Ok("hub") { Screen::Hub } else { Screen::Tool(0) };
+            // BPO_TEST_SCREEN=hub shows the hub, or a tool's ID (e.g. "industry") opens that tool.
+            screen = match std::env::var("BPO_TEST_SCREEN").as_deref() {
+                Ok("hub") => Screen::Hub,
+                Ok(id) => Screen::Tool(app.tools.iter().position(|t| t.id() == id).unwrap_or(0)),
+                Err(_) => Screen::Tool(0),
+            };
             app.screen = screen;
             app.dialog = Dialog::None;
             if let Ok(v) = std::env::var("BPO_TEST_UPDATE") {
@@ -98,6 +106,9 @@ impl SlipwayApp {
             }
             if std::env::var_os("BPO_TEST_ABOUT").is_some() {
                 app.dialog = Dialog::About;
+            }
+            if std::env::var_os("BPO_TEST_WHATSNEW").is_some() {
+                app.dialog = Dialog::WhatsNew;
             }
             if std::env::var_os("BPO_TEST_PREFS").is_some() {
                 app.dialog = Dialog::Preferences;
@@ -151,13 +162,15 @@ impl SlipwayApp {
         let Some(result) = result else { return };
         self.build = None;
         match result {
-            Ok(entries) => {
+            Ok(dataset) => {
                 let path = self.sh.dir.join("bpos.json");
-                if let Ok(json) = serde_json::to_vec(&entries) {
+                if let Ok(json) = serde_json::to_vec(&dataset.entries) {
                     let _ = data::atomic_write(&path, &json);
                 }
-                let n = entries.len();
-                self.sh.entries = Arc::new(data::load_entries(&path).unwrap_or(entries));
+                let _ = dataset.recipes.save(&self.sh.dir.join("recipes.json"));
+                let n = dataset.entries.len();
+                self.sh.entries = Arc::new(data::load_entries(&path).unwrap_or(dataset.entries));
+                self.sh.recipes = Arc::new(dataset.recipes);
                 self.sh.bump();
                 self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.") };
             }
@@ -216,6 +229,8 @@ impl SlipwayApp {
             let sh = &mut self.sh;
             esi::save_jobs(&esi::jobs_path(&sh.dir), &r.jobs);
             esi::save_details(&esi::details_path(&sh.dir), &r.details);
+            esi::save_copies(&esi::copies_path(&sh.dir), &r.copies);
+            sh.copies = Arc::new(r.copies.clone());
             sh.jobs = Arc::new(r.jobs.clone());
             sh.details = Arc::new(r.details.clone());
             let now = now_hhmm();
@@ -283,6 +298,12 @@ impl SlipwayApp {
                 Request::Home => self.go_home(),
                 Request::ReleaseNotes(v, n) => self.dialog = Dialog::ReleaseNotes(v, n),
                 Request::SaveAll => self.save_all(),
+                Request::OpenTool(id) => {
+                    if let Some(i) = self.tools.iter().position(|t| t.id() == id) {
+                        self.open_tool(i);
+                    }
+                }
+                Request::BuildGameData => self.start_build(None),
             }
         }
     }
@@ -325,6 +346,10 @@ impl SlipwayApp {
                     if self.sh.updates.avail.is_none() {
                         self.sh.check_for_updates(true);
                     }
+                    ui.close();
+                }
+                if ui.button(format!("What's new in {}", data::VERSION)).clicked() {
+                    self.dialog = Dialog::WhatsNew;
                     ui.close();
                 }
                 if ui.button(format!("About {}", data::APP_NAME)).clicked() {
@@ -491,15 +516,41 @@ impl SlipwayApp {
                     ui.set_width(460.0);
                     ui.label(RichText::new(format!("What's new in {version}")).font(font_bold(16.0)));
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        if notes.is_empty() {
-                            ui.label(RichText::new("No notes were written for this release.").color(MUTED));
-                        } else {
-                            ui.label(notes.as_str());
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| notes_ui(ui, notes));
+                    ui.add_space(10.0);
+                    ui.button("Close").clicked()
+                });
+                close = r.inner || r.should_close();
+            }
+            Dialog::WhatsNew => {
+                let releases = changelog::releases();
+                let (current, earlier): (Vec<_>, Vec<_>) = releases.into_iter().partition(|r| r.version == data::VERSION);
+                let r = egui::Modal::new(egui::Id::unique("whatsnew")).show(ctx, |ui| {
+                    ui.set_width(500.0);
+                    ui.label(RichText::new(format!("What's new in {}", data::VERSION)).font(font_bold(16.0)));
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        notes_ui(ui, current.first().map(|r| r.notes.as_str()).unwrap_or_default());
+                        if !earlier.is_empty() {
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.label(RichText::new("EARLIER VERSIONS").font(font_bold(11.0)).color(MUTED));
+                            for rel in &earlier {
+                                egui::CollapsingHeader::new(RichText::new(&rel.version).font(font_bold(13.5)))
+                                    .id_salt(("whatsnew", &rel.version))
+                                    .default_open(false)
+                                    .show(ui, |ui| notes_ui(ui, &rel.notes));
+                            }
                         }
                     });
                     ui.add_space(10.0);
-                    ui.button("Close").clicked()
+                    let mut close = false;
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            close = shaped_button(ui, "Close", false, 28.0).clicked();
+                        });
+                    });
+                    close
                 });
                 close = r.inner || r.should_close();
             }

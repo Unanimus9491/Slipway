@@ -26,8 +26,8 @@ and keeps only the blueprint list. Repeat via *File › Download / update game d
 
 ## The hub
 Slipway is a set of tools behind a home screen. The hub shows a tile per tool: **Blueprint Collection**
-(with your owned / fully researched dial and running jobs) and, coming later, **Industry Planner**,
-**Planetary Interaction** and **Fleet Planner**. Below the tiles are your EVE characters, which every tool
+(with your owned / fully researched dial and running jobs), **Industry Planner** (your saved plans) and,
+coming later, **Planetary Interaction** and **Fleet Planner**. Below the tiles are your EVE characters, which every tool
 shares. Click a tile to open the tool.
 
 Slipway reopens the tool you used last. To get back to the hub, click **⌂ Slipway** at the top left,
@@ -38,6 +38,36 @@ Export collection to CSV…**.
 The hub's numbers for Blueprint Collection always use the same rules, whatever the tool's filters are set
 to: market-listed blueprints only, unobtainable tiers only if you own them, ignored ones left out, all
 categories and all characters.
+
+## Using the Industry Planner
+The planner needs recipes in the game data: if it says so, click **Download game data** once.
+
+**Plan selection** lists your saved plans (click one to open it; Rename and Delete are on the right).
+**+ New plan** opens a picker: your favourites (the ★ blueprints from Blueprint Collection) come first, and
+typing searches every blueprint, owned or not, with BPO / BPC badges. The link at the bottom jumps to
+Blueprint Collection to manage favourites.
+
+The **worktree** reads like EVE's industry window: the final product is on the right and its inputs flow in
+from the left. Each stage shows how many are needed, the runs (and output per run), anything left over, job
+time, your blueprint (BPO, BPC with runs left, or none) and its ME / TE.
+- **Build an input:** gold-edged tiles with a **+** can be made. Click one and its stage and inputs appear
+  further left, down to raw materials. A small BPO / BPC tag means you own that blueprint.
+- **Quantity to make** at the top recalculates every input down the chain.
+- **Click a stage** for its pop-up: its figures, its ME and TE (they start at your best BPO or BPC, or 0, and
+  apply to that item across the plan), and **As Input** to collapse the branch back into a bought item (a
+  dashed tile; click it to build it again).
+- **View**: **Detailed** shows full cards with every figure; **Compact** uses slim cards in tight columns, with
+  bought inputs as a small strip on each card's left, so long chains fit on screen. Both are remembered.
+- **Merge duplicates** shows each item once, with the amounts needed across the plan added up (and runs
+  rounded once, so it can need less). It works in both views. Building or pressing As Input on a merged item
+  applies everywhere it's used.
+- **Drag** to pan, **scroll** to zoom, **Fit** to see everything; **Expand all** / **Collapse all**.
+- The **shopping list** adds up everything to buy across the tree (items you could build but buy are marked
+  **BUY**), with the number of jobs and the total job time.
+
+Materials use EVE's formula, max(runs, ⌈base × runs × (1 − ME%)⌉), without structure or rig bonuses; job
+times use blueprint TE only. A new plan is saved with **Save plan** (leaving without saving asks first);
+after that, changes save automatically to `plans.json`.
 
 ## Using Blueprint Collection
 Each card is one blueprint and has three slots:
@@ -60,11 +90,11 @@ with **Expand all / Collapse all**; expanded groups are remembered between sessi
 **File › Preferences…** (Ctrl+,) sets the card style: Rounded, Chamfered (default), Clipped or Machined.
 Ship groups follow the in-game ship tree (frigates → destroyers → cruisers → battlecruisers →
 battleships → capitals → industrial). Other groups are alphabetical. The ship order is a
-hand-made list in `src/core/gamedata.rs` (`SHIP_TREE_ORDER`), because the game data doesn't include the tree layout.
+hand-made list in `crates/core/src/gamedata.rs` (`SHIP_TREE_ORDER`), because the game data doesn't include the tree layout.
 
 Outside ships and reactions, groups are sections of the in-game market tree, so related item groups share
 one header (e.g. light, heavy, auto-targeting and assault missiles all sit under **Missiles**). Each card
-still shows its own item group. Very broad market sections (`SPLIT_SECTIONS` in `src/core/gamedata.rs`: Turrets &
+still shows its own item group. Very broad market sections (`SPLIT_SECTIONS` in `crates/core/src/gamedata.rs`: Turrets &
 Launchers, Rigs, Components) are split one level deeper.
 
 **Ignore** removes a blueprint from your completion count, for example BPC-only items
@@ -108,10 +138,18 @@ re-pin it if you had the old name pinned to the taskbar or Start menu.
 This needs the repo's releases to be public. Keep the exe in a folder you own, like Documents or
 Desktop, rather than Program Files, so it's allowed to replace itself.
 
+**Help › What's new** shows what changed in the version you're running, with earlier versions below.
+The notes come from [`CHANGELOG.md`](CHANGELOG.md), which is built into the exe; each GitHub release
+uses its version's section too, so the banner's **What's new** shows the same text. Every release
+needs a `## <version>` section there (a test checks it).
+
 ## Your data
 Saved automatically in `%APPDATA%\Slipway\`: `collection.json` (your progress), `bpos.json`
-(blueprint list), `settings.json` (expanded groups, the Click group setting and the card style), `accounts.json`, `sync_details.json` and `jobs.json`
-(EVE logins, synced originals and industry jobs) and `icons\` (image cache from images.evetech.net). If you used the app before the rename, the old
+(blueprint list), `recipes.json` (what every blueprint uses and makes, for planning), `plans.json`
+(your Industry Planner plans), `settings.json`
+(the tool you used last, expanded groups, the Click group setting, the card style and the planner's view), `accounts.json`,
+`sync_details.json`, `sync_copies.json` and `jobs.json` (EVE logins, synced originals and copies, and industry
+jobs) and `icons\` (image cache from images.evetech.net). If you used the app before the rename, the old
 `%APPDATA%\EVE BPO Tracker\` folder is moved here on first run, so existing progress carries over
 (including from the earlier Python version).
 Use *Blueprint Collection › Back up collection* occasionally. *Export collection to CSV* gives you a spreadsheet.
@@ -123,20 +161,30 @@ Use *Blueprint Collection › Back up collection* occasionally. *Export collecti
 - The UI font is Inter, under the SIL Open Font License (`assets/fonts/OFL.txt`).
 
 ## Project layout
-- `src/shell/`: the window around the tools: menus, shared dialogs, EVE sync, updates
-  - `hub.rs`: the hub screen (tool tiles and characters)
-- `src/core/`: shared by every tool
+Slipway is a Cargo workspace. Each tool is its own crate and depends only on `slipway-core`, never on
+another tool; the app at the root hosts them. `cargo build --release` still builds one `slipway.exe`,
+and plain `cargo test` runs every crate's tests.
+
+- `src/` (the app, package `slipway`): `main.rs`, and `shell/` for the window around the tools: menus,
+  shared dialogs, EVE sync, updates, and `hub.rs`, the hub screen (tool tiles and characters)
+- `crates/core/` (`slipway-core`): shared by every tool
+  - `tool.rs`: the `Tool` interface a tool implements so the shell can host it
   - `gamedata.rs`: blueprint list builder (from the SDE), app constants, data folder
   - `esi.rs`: EVE login (SSO with PKCE) and blueprint sync
   - `shared.rs`: the state every tool sees (game data, characters, jobs, settings, updates)
   - `settings.rs`: `settings.json`, shared by the shell and the tools
+  - `recipes.rs`: manufacturing and reaction recipes (`recipes.json`), built with the game data
+  - `changelog.rs`: the built-in copy of `CHANGELOG.md` for Help › What's new
   - `icons.rs`: background image loading and disk cache
   - `updater.rs`: in-app updates from GitHub releases
   - `instance.rs`: keeps Slipway to one running copy
   - `theme.rs`, `widgets.rs`: Solus colours and fonts, card shapes, shared widgets
-- `src/tools/`: one folder per tool; `mod.rs` has the `Tool` interface and the planned tools
-  - `collection/`: Blueprint Collection (card grid, filters, detail panel), `store.rs` (your collection,
-    CSV export) and `motifs.rs` (card animations)
+- `crates/collection/` (`slipway-collection`): Blueprint Collection (card grid, filters, detail panel),
+  `store.rs` (your collection, CSV export) and `motifs.rs` (card animations)
+- `crates/industry/` (`slipway-industry`): Industry Planner: `plan.rs` (plans, the worktree maths,
+  shopping list), `canvas.rs` (the pannable worktree) and `lib.rs` (plan selection, dialogs)
+
+The version is set once, under `[workspace.package]` in the root `Cargo.toml`.
 
 ## License
 The code is released under the [MIT License](LICENSE). Copyright © 2026 Unanimus.

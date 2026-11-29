@@ -1,12 +1,35 @@
 //! The hub: a tile per tool (live stats on built tools, "Coming soon" on planned ones) and the
 //! EVE characters every tool shares.
 
-use crate::core::gamedata as data;
-use crate::core::shared::Shared;
-use crate::core::theme::*;
-use crate::core::widgets::*;
-use crate::tools::{Icon, PLANNED, Summary, Tone, Tool};
+use slipway_core::gamedata as data;
+use slipway_core::shared::Shared;
+use slipway_core::theme::*;
+use slipway_core::widgets::*;
+use slipway_core::tool::{Icon, Summary, Tone, Tool};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+
+/// Tools that aren't built yet, shown on the hub as "Coming soon".
+pub struct Planned {
+    pub name: &'static str,
+    pub tagline: &'static str,
+    pub blurb: [&'static str; 2],
+    pub icon: Icon,
+}
+
+pub const PLANNED: [Planned; 2] = [
+    Planned {
+        name: "Planetary Interaction",
+        tagline: "Colonies, extractors and production",
+        blurb: ["Your PI setups across characters.", "Extractor timers and output at a glance."],
+        icon: Icon::Planet,
+    },
+    Planned {
+        name: "Fleet Planner",
+        tagline: "Mining fleet output from fits, skills and pilots",
+        blurb: ["Pick your pilots and their fits.", "See yield per hour, per ship and fleet-wide."],
+        icon: Icon::Mining,
+    },
+];
 
 const TILE_H: f32 = 236.0;
 const TILE_GAP: f32 = 14.0;
@@ -67,7 +90,7 @@ fn tiles(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usize>
     for (i, tool) in tools.iter().enumerate() {
         let rect = at(i);
         let resp = ui.interact(rect, ui.scope_id().with(("tile", tool.id())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        let icon = if tool.id() == "collection" { Icon::Blueprint } else { Icon::Industry };
+        let icon = tool.icon();
         let is_last = last.as_deref() == Some(tool.id());
         live_tile(ui.painter(), rect, tool.name(), tool.tagline(), icon, &tool.summary(sh), is_last, resp.hovered());
         if resp.clicked() {
