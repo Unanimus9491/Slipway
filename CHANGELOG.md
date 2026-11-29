@@ -3,6 +3,17 @@
 What's new in each version of Slipway. The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.6.3
+- Choose which blueprint each stage is built with. The stage pop-up lists every original and copy you own, with who holds it and its ME/TE, and locks ME/TE to the one you pick. Pick Sim to try any ME/TE yourself, with a Max button for ME 10 / TE 20.
+- A copy without enough runs left for the stage is flagged in red, and its card's BPC badge gets a "!".
+- Stages built without a blueprint you own (simulated, or a reaction formula you don't have) are marked Sim and have a pale blue edge.
+- Stage cards show when one of your blueprints is busy in EVE: the same turning cog, rings or chevrons as in Blueprint Collection, a gold sweep, and a line saying what's running and how long is left.
+- Extend a plan upwards: the + box after the final product lists what it's used in. Pick one to make it the new final product, with your chain built underneath and enough made to use up what you were making.
+- Make this the final output: any stage can become the plan's final product, keeping just its own branch.
+- Undo and Redo in the worktree (Ctrl+Z / Ctrl+Y), for every change to a plan.
+- Compact cards use short activity names (Manu, Reac) so the blueprint tag always fits.
+- A small note at the bottom of the hub: if you find Slipway helpful, ISK donations to Unanimus in game are appreciated.
+
 ## 0.6.2
 - Start a plan straight from Blueprint Collection: select a blueprint and press Start a plan at the bottom of the inspector to open it in the Industry Planner.
 - The inspector also lists every saved plan that uses the blueprint, either as the final product (Final) or as a built stage (Stage). Click one to open it. Hover a long plan name to see all of it.

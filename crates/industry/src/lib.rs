@@ -4,16 +4,20 @@
 mod canvas;
 pub mod plan;
 
+use crate::canvas::JobInfo;
 use crate::canvas::{Action, View};
-use crate::plan::{Owned, Ownership, Plan, Shopping};
+use crate::plan::{BpChoice, BpKind, BpOption, Owned, Ownership, Plan, Shopping};
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use slipway_core::esi;
 use slipway_core::gamedata::Entry;
 use slipway_core::icons::Icons;
+use slipway_core::motifs::Motif;
 use slipway_core::settings::Settings;
 use slipway_core::shared::{Request, Shared};
 use slipway_core::theme::*;
 use slipway_core::tool::{Icon, Summary, Tone, Tool};
 use slipway_core::widgets::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 const PLANS_FILE: &str = "plans.json";
@@ -84,6 +88,47 @@ pub struct IndustryTool {
     plans_dirty: std::cell::Cell<bool>,
     /// `Shared::rev` when `Shared::plans` was last published.
     published_rev: u64,
+    /// Undo/redo per plan (by ID), for this session.
+    histories: HashMap<u64, History>,
+    /// The "Used in…" dropdown after the final product: where its box is, and the search text.
+    used_in: Option<(Rect, String)>,
+}
+
+/// The automatic plan name, "Product × qty".
+fn auto_name(plan: &Plan, recipes: &slipway_core::recipes::Recipes) -> String {
+    format!("{} × {}", recipes.name(plan.product_id), thousands(plan.qty))
+}
+
+/// The plan still has its automatic name (so it should follow the product and quantity).
+fn has_auto_name(o: &Open, recipes: &slipway_core::recipes::Recipes) -> bool {
+    o.auto_name || o.plan.name == auto_name(&o.plan, recipes)
+}
+
+/// Most undo steps kept per plan.
+const HISTORY_MAX: usize = 100;
+
+/// A plan's undo and redo steps (whole copies of the plan; they're small).
+#[derive(Default)]
+struct History {
+    undo: Vec<Plan>,
+    redo: Vec<Plan>,
+    /// The plan as of the last recorded change.
+    last: Option<Plan>,
+    last_at: Option<std::time::Instant>,
+    /// The last change only touched numbers or the name (so a quick follow-up joins the same step).
+    last_minor: bool,
+}
+
+/// Same plan apart from when it was edited.
+fn same_content(a: &Plan, b: &Plan) -> bool {
+    let mut b = b.clone();
+    b.edited = a.edited;
+    *a == b
+}
+
+/// Only quantities, ME/TE or the name differ: typing and stepper clicks in a row count as one step.
+fn minor_change(a: &Plan, b: &Plan) -> bool {
+    a.product_id == b.product_id && a.expanded == b.expanded && a.as_input == b.as_input && a.bp == b.bp
 }
 
 fn now_unix() -> i64 {
@@ -125,6 +170,8 @@ impl IndustryTool {
             pending: Go::Selection,
             plans_dirty: std::cell::Cell::new(true),
             published_rev: 0,
+            histories: HashMap::new(),
+            used_in: None,
         };
         if sh.test {
             if let Ok(v) = std::env::var("BPO_TEST_VIEW") {
@@ -140,6 +187,8 @@ impl IndustryTool {
                 && let Some(p) = tool.plans.get(i).cloned()
             {
                 tool.open_plan(p, true);
+                // BPO_TEST_STAGE=<path> opens that stage's pop-up
+                tool.selected = std::env::var("BPO_TEST_STAGE").ok();
             }
             if std::env::var_os("BPO_TEST_NEWPLAN").is_some() {
                 tool.dialog = Dialog::NewPlan { search: std::env::var("BPO_TEST_SEARCH").unwrap_or_default(), focus: false };
@@ -156,6 +205,11 @@ impl IndustryTool {
     }
 
     fn open_plan(&mut self, plan: Plan, saved: bool) {
+        let h = self.histories.entry(plan.id).or_default();
+        if h.last.is_none() {
+            h.last = Some(plan.clone());
+        }
+        self.used_in = None;
         self.open = Some(Open { auto_name: false, plan, saved });
         self.screen = Screen::Tree;
         self.view = View::default();
@@ -176,8 +230,63 @@ impl IndustryTool {
         }
     }
 
-    /// Store the open plan's changes (saved plans only).
+    /// Record the open plan's change for undo, and store it (saved plans only).
     fn changed(&mut self) {
+        self.record();
+        self.store();
+    }
+
+    /// Add an undo step for the open plan's latest change (quick number/name edits join one step).
+    fn record(&mut self) {
+        let Some(o) = &self.open else { return };
+        let h = self.histories.entry(o.plan.id).or_default();
+        let Some(last) = h.last.take() else {
+            h.last = Some(o.plan.clone());
+            return;
+        };
+        if same_content(&last, &o.plan) {
+            h.last = Some(last);
+            return;
+        }
+        let minor = minor_change(&last, &o.plan);
+        let recent = h.last_at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0);
+        if !(minor && h.last_minor && recent) {
+            h.undo.push(last);
+            if h.undo.len() > HISTORY_MAX {
+                h.undo.remove(0);
+            }
+        }
+        h.redo.clear();
+        h.last = Some(o.plan.clone());
+        h.last_at = Some(std::time::Instant::now());
+        h.last_minor = minor;
+    }
+
+    fn can_undo(&self, redo: bool) -> bool {
+        self.open.as_ref().and_then(|o| self.histories.get(&o.plan.id)).is_some_and(|h| if redo { !h.redo.is_empty() } else { !h.undo.is_empty() })
+    }
+
+    /// Step the open plan back (or forward, `redo`) through its history.
+    fn undo(&mut self, redo: bool) {
+        let Some(o) = &mut self.open else { return };
+        let h = self.histories.entry(o.plan.id).or_default();
+        let (from, to) = if redo { (&mut h.redo, &mut h.undo) } else { (&mut h.undo, &mut h.redo) };
+        let Some(prev) = from.pop() else { return };
+        to.push(o.plan.clone());
+        if prev.product_id != o.plan.product_id || prev.expanded != o.plan.expanded {
+            self.view.fit = true;
+        }
+        o.plan = prev;
+        h.last = Some(o.plan.clone());
+        h.last_at = None;
+        h.last_minor = false;
+        self.selected = None;
+        self.used_in = None;
+        self.store();
+    }
+
+    /// Store the open plan (saved plans only).
+    fn store(&mut self) {
         let Some(o) = &mut self.open else { return };
         o.plan.edited = now_unix();
         if o.saved {
@@ -337,7 +446,7 @@ impl IndustryTool {
     fn worktree(&mut self, ui: &mut Ui, sh: &mut Shared) {
         let Some(o) = &self.open else { return };
         let graph = {
-            let own = Ownership { originals: &sh.collection.originals, copies: &sh.copies };
+            let own = ownership(sh);
             plan::graph(&o.plan, &sh.recipes, &own, self.merge)
         };
         let Some(graph) = graph else {
@@ -363,6 +472,9 @@ impl IndustryTool {
         let mut changed = false;
         let mut back = false;
         let mut save = false;
+        let mut undo: Option<bool> = None;
+        // what the final product can be used in, for the "Used in…" box
+        let users = plan::users_of(&self.open.as_ref().expect("open plan").plan, &sh.recipes);
         // Fit after the tree is rebuilt next frame, so the new shape is what gets fitted.
         let mut refit = false;
         egui::CentralPanel::default_margins().frame(egui::Frame::new().fill(GROUND).inner_margin(egui::Margin { left: 16, right: 8, top: 6, bottom: 0 })).show(
@@ -370,6 +482,7 @@ impl IndustryTool {
             |ui| {
                 sh.update_banner(ui);
                 let back_label = self.back_label();
+                let (can_undo, can_redo) = (self.can_undo(false), self.can_undo(true));
                 let o = self.open.as_mut().expect("open plan");
                 ui.horizontal(|ui| {
                     if shaped_button(ui, back_label, false, 30.0).clicked() {
@@ -382,6 +495,13 @@ impl IndustryTool {
                     if name.changed() {
                         o.auto_name = false;
                         changed = true;
+                    }
+                    ui.add_space(8.0);
+                    if ui.add_enabled_ui(can_undo, |ui| shaped_button(ui, "↩ Undo", false, 30.0)).inner.on_hover_text("Undo (Ctrl+Z)").clicked() {
+                        undo = Some(false);
+                    }
+                    if ui.add_enabled_ui(can_redo, |ui| shaped_button(ui, "Redo ↪", false, 30.0)).inner.on_hover_text("Redo (Ctrl+Y)").clicked() {
+                        undo = Some(true);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if o.saved {
@@ -403,9 +523,10 @@ impl IndustryTool {
                         let mut qty = o.plan.qty;
                         let r = ui.add(egui::DragValue::new(&mut qty).range(1..=1_000_000_000u64).speed(1.0).custom_formatter(|v, _| thousands(v as u64)));
                         if r.changed() && qty != o.plan.qty {
+                            let rename = has_auto_name(o, &sh.recipes);
                             o.plan.qty = qty.max(1);
-                            if o.auto_name {
-                                o.plan.name = format!("{} × {}", sh.recipes.name(o.plan.product_id), thousands(o.plan.qty));
+                            if rename {
+                                o.plan.name = auto_name(&o.plan, &sh.recipes);
                             }
                             changed = true;
                         }
@@ -437,13 +558,26 @@ impl IndustryTool {
                     }
                 });
                 ui.add_space(4.0);
-                let (action, selected_rect) = canvas::show(ui, &graph, self.compact, &sh.recipes, &mut self.icons, &mut self.view, self.selected.as_deref());
+                let jobs = jobs_by_blueprint(&sh.jobs, esi::now_unix());
+                let (action, selected_rect) = canvas::show(
+                    ui,
+                    &graph,
+                    self.compact,
+                    &sh.recipes,
+                    &mut self.icons,
+                    &mut self.view,
+                    self.selected.as_deref(),
+                    &jobs,
+                    sh.test,
+                    !users.is_empty(),
+                    self.used_in.is_some(),
+                );
                 match action {
                     Some(Action::Expand(path)) => {
                         // merged inputs stand for the item everywhere it's bought
                         match path.strip_prefix('#').and_then(|t| t.parse::<u32>().ok()) {
                             Some(item) => {
-                                let own = Ownership { originals: &sh.collection.originals, copies: &sh.copies };
+                                let own = ownership(sh);
                                 o.plan.expand_item(item, &sh.recipes, &own)
                             }
                             None => o.plan.expand(&path),
@@ -451,7 +585,14 @@ impl IndustryTool {
                         changed = true;
                     }
                     Some(Action::Select(path)) => self.selected = Some(path),
-                    Some(Action::Deselect) => self.selected = None,
+                    Some(Action::Deselect) => {
+                        self.selected = None;
+                        self.used_in = None;
+                    }
+                    Some(Action::UsedIn(r)) => {
+                        self.selected = None;
+                        self.used_in = if self.used_in.is_some() { None } else { Some((r, String::new())) };
+                    }
                     None => {}
                 }
                 // hint along the bottom
@@ -466,6 +607,23 @@ impl IndustryTool {
                 let fit_r = Rect::from_min_size(pos2(r.right() - 52.0, r.bottom() - 36.0), vec2(44.0, 28.0));
                 if ui.put(fit_r, egui::Button::new("Fit")).on_hover_text("Fit the whole tree in view").clicked() {
                     self.view.fit = true;
+                }
+                if let Some((at, search)) = &mut self.used_in {
+                    match used_in_popup(ui.ctx(), *at, search, &users, o.plan.product_id, sh, &mut self.icons) {
+                        Some(Some((product, per_run))) => {
+                            let qty = plan::qty_to_use_up(o.plan.qty, per_run, &sh.recipes, product);
+                            let rename = has_auto_name(o, &sh.recipes);
+                            o.plan.extend_up(product, qty);
+                            if rename {
+                                o.plan.name = auto_name(&o.plan, &sh.recipes);
+                            }
+                            self.used_in = None;
+                            refit = true;
+                            changed = true;
+                        }
+                        Some(None) => self.used_in = None,
+                        None => {}
+                    }
                 }
                 if let Some(path) = self.selected.clone()
                     && let Some(nr) = selected_rect
@@ -486,6 +644,9 @@ impl IndustryTool {
         if back {
             self.leave_tree(sh);
         }
+        if let Some(redo) = undo {
+            self.undo(redo);
+        }
     }
 
     /// The pop-up beside a clicked stage: its figures, ME/TE, and "As Input". Returns true if the plan changed.
@@ -499,15 +660,16 @@ impl IndustryTool {
         let reaction = node.recipe.activity == slipway_core::recipes::Activity::Reaction;
         let screen = ui.ctx().content_rect();
         let mut pos = pos2(at.right() + 10.0, at.top());
-        if pos.x + 270.0 > screen.right() {
-            pos.x = at.left() - 280.0;
+        if pos.x + 330.0 > screen.right() {
+            pos.x = at.left() - 340.0;
         }
         let mut changed = false;
         let mut close = false;
+        let mut refit = false;
         let o = self.open.as_mut().expect("open plan");
         egui::Area::new(egui::Id::unique("stage_popup")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).inner_margin(12).show(ui, |ui| {
-                ui.set_width(250.0);
+                ui.set_width(306.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&name).font(font_bold(14.0)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -530,38 +692,117 @@ impl IndustryTool {
                         row("Left over", thousands(node.made - node.need), MUTED);
                     }
                     row("Job time", duration(node.time), TEXT);
-                    let (badge, color) = owned_badge(node.owned);
-                    row("Blueprint", badge, color);
+                    if reaction {
+                        let (badge, color) = owned_badge(node.owned);
+                        row("Blueprint", badge, color);
+                    }
                 });
                 ui.add_space(8.0);
                 if reaction {
                     ui.label(RichText::new("Formula: reactions have no ME or TE.").color(MUTED).font(font(12.0)));
                 } else {
+                    // which blueprint: a radio list, or a dropdown when you own more than three
+                    let bp = node.recipe.blueprint_id;
+                    let options = ownership(sh).options(bp);
+                    let now = esi::now_unix();
+                    let sel = node.chosen.as_ref().and_then(|c| options.iter().position(|x| x == c));
+                    let job = |opt: Option<&BpOption>| opt.and_then(|x| job_for(&sh.jobs, bp, &x.character, x.kind == BpKind::Bpo, now));
+                    ui.label(RichText::new("BLUEPRINT").font(font_bold(11.0)).color(MUTED));
+                    ui.add_space(2.0);
+                    let mut pick: Option<Option<usize>> = None;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if options.len() <= 3 {
+                            for (i, x) in options.iter().enumerate() {
+                                if bp_row(ui, Some(x), sel == Some(i), node.runs, job(Some(x)).as_deref(), false).clicked() {
+                                    pick = Some(Some(i));
+                                }
+                            }
+                            if bp_row(ui, None, sel.is_none(), node.runs, None, false).clicked() {
+                                pick = Some(None);
+                            }
+                        } else {
+                            let cur = sel.map(|i| &options[i]);
+                            let head = bp_row(ui, cur, true, node.runs, job(cur).as_deref(), true);
+                            egui::Popup::from_toggle_button_response(&head).width(head.rect.width()).show(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.set_width(head.rect.width() - 12.0);
+                                for (i, x) in options.iter().enumerate() {
+                                    if bp_row(ui, Some(x), sel == Some(i), node.runs, job(Some(x)).as_deref(), false).clicked() {
+                                        pick = Some(Some(i));
+                                    }
+                                }
+                                if bp_row(ui, None, sel.is_none(), node.runs, None, false).clicked() {
+                                    pick = Some(None);
+                                }
+                            });
+                        }
+                    });
+                    match pick {
+                        Some(Some(i)) => {
+                            o.plan.bp.insert(node.product, options[i].choice());
+                            changed = true;
+                        }
+                        Some(None) => {
+                            o.plan.bp.insert(node.product, BpChoice::Sim);
+                            changed = true;
+                        }
+                        None => {}
+                    }
+                    ui.add_space(8.0);
+                    let locked = node.chosen.is_some();
                     for (label, te, val, max, step) in [("Material efficiency", false, node.me, 10, 1), ("Time efficiency", true, node.te, 20, 2)] {
                         ui.horizontal(|ui| {
                             // fixed label width so both steppers line up
-                            ui.allocate_ui_with_layout(vec2(132.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                                ui.set_min_width(132.0);
+                            ui.allocate_ui_with_layout(vec2(150.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                                ui.set_min_width(150.0);
+                                if locked {
+                                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                                    padlock(ui.painter(), r.min, MUTED);
+                                }
                                 ui.label(label);
                             });
-                            if let Some(v) = stepper(ui, val as i32, 0, max, step, true) {
+                            if let Some(v) = stepper(ui, val as i32, 0, max, step, !locked) {
                                 if te { &mut o.plan.te } else { &mut o.plan.me }.insert(node.product, v as u8);
+                                o.plan.bp.insert(node.product, BpChoice::Sim);
                                 changed = true;
                             }
                         });
                     }
-                    let from = match node.owned {
-                        Owned::Original { me, te } => format!("Your BPO is ME {me} / TE {te}."),
-                        Owned::Copy { me, te, .. } => format!("Your best BPC is ME {me} / TE {te}."),
-                        Owned::None => "You don't own this blueprint, so it starts at ME 0 / TE 0.".into(),
-                    };
-                    ui.label(RichText::new(format!("{from} Changes apply to {name} everywhere in this plan.")).color(MUTED).font(font(11.5)));
-                    let overridden = o.plan.me.contains_key(&node.product) || o.plan.te.contains_key(&node.product);
-                    if overridden && ui.small_button("Use my blueprint's ME/TE").clicked() {
-                        o.plan.me.remove(&node.product);
-                        o.plan.te.remove(&node.product);
-                        changed = true;
+                    if !locked {
+                        ui.horizontal(|ui| {
+                            ui.add_space(154.0);
+                            let at_max = node.me >= 10 && node.te >= 20;
+                            if ui.add_enabled(!at_max, egui::Button::new("Max (ME 10 / TE 20)")).clicked() {
+                                o.plan.me.insert(node.product, 10);
+                                o.plan.te.insert(node.product, 20);
+                                o.plan.bp.insert(node.product, BpChoice::Sim);
+                                changed = true;
+                            }
+                        });
                     }
+                    if let Some(c) = &node.chosen
+                        && let Some(runs) = c.runs
+                        && runs < node.runs
+                    {
+                        let text = format!("Needs {} runs; this copy has {} left.", thousands(node.runs), thousands(runs));
+                        ui.label(RichText::new(text).color(MISSING_WARN).font(font(11.5)));
+                    }
+                    if node.fallback {
+                        ui.label(
+                            RichText::new("The blueprint picked for this item wasn't found after the last sync, so your best one is used.")
+                                .color(MISSING_WARN)
+                                .font(font(11.5)),
+                        );
+                    }
+                    let note = match &node.chosen {
+                        Some(c) => format!("Locked to {}'s {} (ME {} / TE {}). Pick Sim to try other values.", c.character, c.kind.label(), c.me, c.te),
+                        None if options.is_empty() => {
+                            format!("You don't own this blueprint, so it's simulated. Set ME/TE freely; applies to {name} everywhere in this plan.")
+                        }
+                        None => format!("Simulated blueprint: set ME/TE freely. Applies to {name} everywhere in this plan."),
+                    };
+                    ui.label(RichText::new(note).color(MUTED).font(font(11.5)));
                 }
                 ui.add_space(8.0);
                 if is_root {
@@ -585,11 +826,36 @@ impl IndustryTool {
                         format!("Collapse this branch: buy {name} instead of building it.")
                     };
                     ui.label(RichText::new(what).color(MUTED).font(font(11.5)));
+                    // make this stage the final product, keeping only its branch
+                    ui.add_space(8.0);
+                    let paths = if graph.merged { o.plan.built_paths_of(node.product) } else { vec![node.path.clone()] };
+                    let mut rerooted = o.plan.clone();
+                    rerooted.reroot(&paths, node.product, node.need);
+                    let kept = plan::graph(&rerooted, &sh.recipes, &ownership(sh), graph.merged).map_or(1, |g| g.nodes.len());
+                    let removed = graph.nodes.len().saturating_sub(kept);
+                    if shaped_button(ui, "Make this the final output", false, 30.0).clicked() {
+                        if has_auto_name(o, &sh.recipes) {
+                            rerooted.name = auto_name(&rerooted, &sh.recipes);
+                        }
+                        o.plan = rerooted;
+                        changed = true;
+                        close = true;
+                        refit = true;
+                    }
+                    let gone = match removed {
+                        1 => "Removes 1 other stage.".to_string(),
+                        n => format!("Removes {n} other stages."),
+                    };
+                    let line = format!("Makes {} {name} the final product with its branch. {gone}", thousands(node.need));
+                    ui.label(RichText::new(line).color(MUTED).font(font(11.5)));
                 }
             });
         });
         if close {
             self.selected = None;
+        }
+        if refit {
+            self.view.fit = true;
         }
         changed
     }
@@ -642,7 +908,7 @@ impl IndustryTool {
                             };
                             ui.label(RichText::new(msg).color(MUTED));
                         }
-                        let own = Ownership { originals: &sh.collection.originals, copies: &sh.copies };
+                        let own = ownership(sh);
                         for e in rows {
                             if blueprint_row(ui, e, own.of(e.id), favs.contains(&e.id), &mut self.icons).clicked() {
                                 picked = Some(e.id);
@@ -731,6 +997,7 @@ impl IndustryTool {
                 if let Some(yes) = answer {
                     if yes {
                         self.plans.retain(|p| p.id != id);
+                        self.histories.remove(&id);
                         self.save_plans();
                     }
                     close = true;
@@ -761,8 +1028,8 @@ impl IndustryTool {
                     Some(n @ (1 | 2)) => {
                         if n == 1 {
                             self.save_open();
-                        } else {
-                            self.open = None;
+                        } else if let Some(o) = self.open.take() {
+                            self.histories.remove(&o.plan.id);
                         }
                         self.dialog = Dialog::None;
                         let to = std::mem::replace(&mut self.pending, Go::Selection);
@@ -778,6 +1045,235 @@ impl IndustryTool {
             self.dialog = Dialog::None;
         }
     }
+}
+
+/// Pale blue for simulated blueprints (no blueprint: ME/TE set by hand, or a reaction formula you
+/// don't own): the Sim tag and the stage card's edge.
+pub(crate) const SIM: Color32 = Color32::from_rgb(0x9c, 0xcc, 0xf0);
+
+/// Running EVE jobs by blueprint type: the motif to show (manufacturing/reaction, then copying,
+/// then ME, then TE research, as in Blueprint Collection) and a line describing it.
+fn jobs_by_blueprint(jobs: &[esi::Job], now: i64) -> HashMap<u32, JobInfo> {
+    let mut by: HashMap<u32, Vec<&esi::Job>> = HashMap::new();
+    for j in jobs.iter().filter(|j| j.is_running(now)) {
+        by.entry(j.type_id).or_default().push(j);
+    }
+    let rank = |a: esi::Activity| match a {
+        esi::Activity::Manufacturing | esi::Activity::Reaction => 0,
+        esi::Activity::Copying => 1,
+        esi::Activity::MeResearch => 2,
+        esi::Activity::TeResearch => 3,
+    };
+    by.into_iter()
+        .map(|(bp, mut list)| {
+            list.sort_by_key(|j| (rank(j.activity), j.end));
+            let j = list[0];
+            let motif = match j.activity {
+                esi::Activity::Manufacturing | esi::Activity::Reaction => Motif::Cog,
+                esi::Activity::Copying => Motif::Rings,
+                esi::Activity::MeResearch => Motif::Chevrons { clockwise: true },
+                esi::Activity::TeResearch => Motif::Chevrons { clockwise: false },
+            };
+            let mut line = format!("{} · {} · {} left", j.activity.label(), j.character, esi::format_remaining(j.end - now));
+            if list.len() > 1 {
+                line.push_str(&format!(" (+{} more)", list.len() - 1));
+            }
+            (bp, JobInfo { motif, line })
+        })
+        .collect()
+}
+
+/// A character's running job on a blueprint type, for the picker rows: "TE research · 2d 4h left".
+/// Copies can't be researched or copied, so for a BPC (`original` false) only manufacturing counts.
+fn job_for(jobs: &[esi::Job], bp: u32, character: &str, original: bool, now: i64) -> Option<String> {
+    let fits = |a: esi::Activity| original || matches!(a, esi::Activity::Manufacturing | esi::Activity::Reaction);
+    jobs.iter()
+        .filter(|j| j.type_id == bp && j.character == character && j.is_running(now) && fits(j.activity))
+        .min_by_key(|j| j.end)
+        .map(|j| format!("{} · {} left", j.activity.label(), esi::format_remaining(j.end - now)))
+}
+
+/// One option in the stage pop-up's blueprint picker (`opt` None = Sim).
+fn bp_row(ui: &mut Ui, opt: Option<&BpOption>, on: bool, runs_needed: u64, job: Option<&str>, dropdown: bool) -> egui::Response {
+    let h = if job.is_some() { 46.0 } else { 32.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let bg = if on && !dropdown { SLOT_LIT } else { SLOT };
+    let border = if hovered {
+        GOLD_PALE
+    } else if dropdown {
+        Color32::from_rgb(0x4a, 0x44, 0x3e)
+    } else if on {
+        GOLD
+    } else {
+        SLOT_BORDER
+    };
+    shape(p, r, 4.0, 5.0, bg, Stroke::new(1.0, border));
+    let y = r.top() + 16.0;
+    let mut x = r.left() + 10.0;
+    if !dropdown {
+        let c = pos2(x + 5.0, y);
+        p.circle_stroke(c, 5.5, Stroke::new(1.5, if on { GOLD } else { Color32::from_rgb(0x4a, 0x44, 0x3e) }));
+        if on {
+            p.circle_filled(c, 3.0, GOLD);
+        }
+        x += 19.0;
+    }
+    let (tag, tc) = match opt {
+        Some(o) if o.kind == BpKind::Bpo => ("BPO", GOLD),
+        Some(_) => ("BPC", GOLD_PALE),
+        None => ("SIM", SIM),
+    };
+    p.text(pos2(x, y), Align2::LEFT_CENTER, tag, font_bold(11.0), tc);
+    x += 34.0;
+    let mut right = r.right() - if dropdown { 24.0 } else { 10.0 };
+    if dropdown {
+        let c = pos2(r.right() - 14.0, y);
+        p.add(egui::Shape::convex_polygon(vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)], MUTED, Stroke::NONE));
+    }
+    // right-hand details: runs (copies), then ME/TE
+    if let Some(o) = opt {
+        if let Some(runs) = o.runs {
+            let short = runs < runs_needed;
+            let g = p.layout_no_wrap(format!("{} runs", thousands(runs)), font(11.5), if short { MISSING_WARN } else { MUTED });
+            right -= g.size().x;
+            p.galley(pos2(right, y - g.size().y / 2.0), g, MUTED);
+            right -= 8.0;
+        }
+        let g = p.layout_no_wrap(format!("ME {} / TE {}", o.me, o.te), font(12.0), MUTED);
+        right -= g.size().x;
+        p.galley(pos2(right, y - g.size().y / 2.0), g, MUTED);
+    } else {
+        let g = p.layout_no_wrap("set ME/TE yourself".into(), font(12.0), MUTED);
+        right -= g.size().x;
+        p.galley(pos2(right, y - g.size().y / 2.0), g, MUTED);
+    }
+    let who = opt.map_or("Sim (no blueprint)", |o| o.character.as_str());
+    p.text(pos2(x, y), Align2::LEFT_CENTER, elide(p, who, font(13.0), right - 8.0 - x), font(13.0), TEXT);
+    if let Some(j) = job {
+        p.text(pos2(x, r.top() + 33.0), Align2::LEFT_CENTER, elide(p, j, font(11.5), r.right() - 10.0 - x), font(11.5), GOLD_PALE);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// The "Used in…" dropdown under the box after the final product. Returns Some(Some(item, per run))
+/// when one is picked, Some(None) to close it.
+#[allow(clippy::too_many_arguments)]
+fn used_in_popup(
+    ctx: &egui::Context,
+    at: Rect,
+    search: &mut String,
+    users: &[(u32, u32)],
+    product: u32,
+    sh: &Shared,
+    icons: &mut Icons,
+) -> Option<Option<(u32, u32)>> {
+    let mut pick = None;
+    let own = ownership(sh);
+    let fav = |item: u32| sh.recipes.for_product(item).is_some_and(|r| sh.collection.favourites.contains(&r.blueprint_id));
+    let area = egui::Area::new(egui::Id::unique("used_in_popup"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at.left_bottom() + vec2(0.0, 24.0))
+        .constrain(true)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(10).show(ui, |ui| {
+                ui.set_width(340.0);
+                ui.label(RichText::new("Used in…").font(font_bold(14.0)));
+                ui.label(
+                    RichText::new(format!("Items that need {}. Pick one to make it the final product.", sh.recipes.name(product)))
+                        .color(MUTED)
+                        .font(font(11.5)),
+                );
+                ui.add_space(4.0);
+                let r = ui.add(egui::TextEdit::singleline(search).hint_text("Search items…").desired_width(f32::INFINITY));
+                if search.is_empty() && !r.has_focus() && !ui.memory(|m| m.has_focus(r.id)) {
+                    r.request_focus();
+                }
+                ui.add_space(4.0);
+                let q = search.to_lowercase();
+                let shown: Vec<(u32, u32)> = users.iter().copied().filter(|(t, _)| q.is_empty() || sh.recipes.name(*t).to_lowercase().contains(&q)).collect();
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let favs: Vec<(u32, u32)> = if q.is_empty() { shown.iter().copied().filter(|(t, _)| fav(*t)).collect() } else { Vec::new() };
+                    let mut section = |ui: &mut Ui, title: &str, list: &[(u32, u32)], star: bool| {
+                        if list.is_empty() {
+                            return;
+                        }
+                        ui.label(RichText::new(title).font(font_bold(10.5)).color(MUTED));
+                        for &(t, per) in list {
+                            let owned = sh.recipes.for_product(t).map_or(Owned::None, |r| own.of(r.blueprint_id));
+                            if used_in_row(ui, t, per, owned, star, sh, icons).clicked() {
+                                pick = Some(Some((t, per)));
+                            }
+                        }
+                    };
+                    section(ui, "FAVOURITES", &favs, true);
+                    section(ui, if favs.is_empty() { "ITEMS" } else { "ALL" }, &shown, false);
+                    if shown.is_empty() {
+                        ui.label(RichText::new("Nothing matches.").color(MUTED));
+                    }
+                });
+            });
+        });
+    // clicking anywhere else closes it (the box itself toggles it)
+    let (clicked, pos) = ctx.input(|i| (i.pointer.any_click(), i.pointer.interact_pos()));
+    if pick.is_none() && clicked && pos.is_some_and(|p| !area.response.rect.contains(p) && !at.contains(p)) {
+        pick = Some(None);
+    }
+    pick
+}
+
+fn used_in_row(ui: &mut Ui, item: u32, per_run: u32, owned: Owned, star: bool, sh: &Shared, icons: &mut Icons) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        shape(p, r, 4.0, 5.0, SLOT_LIT, Stroke::new(1.0, GOLD_PALE));
+    }
+    if star {
+        p.text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, "★", font(12.0), GOLD);
+    }
+    let ir = Rect::from_min_size(pos2(r.left() + 24.0, r.center().y - 13.0), Vec2::splat(26.0));
+    let name = sh.recipes.name(item);
+    match icons.item(item) {
+        Some(t) => {
+            p.image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            shape_fill(p, ir, 4.0, 4.0, SLOT_LIT);
+            let initials: String = name.split_whitespace().take(2).filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).collect();
+            p.text(ir.center(), Align2::CENTER_CENTER, initials.to_uppercase(), font_bold(9.0), GOLD_PALE);
+        }
+    }
+    let (badge, bc) = match owned {
+        Owned::Original { .. } => ("BPO", GOLD),
+        Owned::Copy { .. } => ("BPC", GOLD_PALE),
+        Owned::None => ("Not owned", MUTED),
+    };
+    let bg = p.layout_no_wrap(badge.into(), font_bold(10.5), bc);
+    let bx = r.right() - 8.0 - bg.size().x;
+    p.galley(pos2(bx, r.center().y - bg.size().y / 2.0), bg, bc);
+    let tx = ir.right() + 9.0;
+    p.text(pos2(tx, r.top() + 13.0), Align2::LEFT_CENTER, elide(p, name, font(13.0), bx - 8.0 - tx), font(13.0), TEXT);
+    p.text(pos2(tx, r.top() + 27.0), Align2::LEFT_CENTER, format!("{} per run", thousands(per_run as u64)), font(11.0), MUTED);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// A small padlock, for ME/TE locked to the chosen blueprint.
+fn padlock(p: &egui::Painter, at: Pos2, c: Color32) {
+    p.rect_filled(Rect::from_min_size(at + vec2(0.0, 5.0), vec2(10.0, 7.0)), 1.0, c);
+    let pts: Vec<Pos2> = (0..=12)
+        .map(|i| {
+            let a = std::f32::consts::PI * (1.0 + i as f32 / 12.0);
+            at + vec2(5.0 + a.cos() * 3.2, 5.5 + a.sin() * 4.0)
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, c)));
+}
+
+/// Everything you own, for working out which blueprint each stage uses.
+fn ownership(sh: &Shared) -> Ownership<'_> {
+    Ownership { originals: &sh.collection.originals, copies: &sh.copies, details: &sh.details }
 }
 
 fn needs_game_data(ui: &mut Ui, sh: &mut Shared) {
@@ -928,7 +1424,7 @@ impl Tool for IndustryTool {
         self.icons.poll(&sh.ctx);
         // Tell the other tools which saved plans use each blueprint.
         if self.plans_dirty.get() || self.published_rev != sh.rev {
-            let own = Ownership { originals: &sh.collection.originals, copies: &sh.copies };
+            let own = ownership(sh);
             let view = plan::plans_view(&self.plans, &sh.recipes, &own);
             if *sh.plans != view {
                 sh.plans = std::sync::Arc::new(view);
@@ -958,7 +1454,21 @@ impl Tool for IndustryTool {
         let ctx = ui.ctx().clone();
         if matches!(self.dialog, Dialog::None) {
             let (esc, mouse_back) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.button_pressed(egui::PointerButton::Extra1)));
+            // Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) in the worktree, unless a text box has the keys
+            if matches!(self.screen, Screen::Tree) && !ctx.egui_wants_keyboard_input() {
+                let (redo, undo) = ctx.input_mut(|i| {
+                    let redo =
+                        i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+                    (redo, i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+                });
+                if redo {
+                    self.undo(true);
+                } else if undo {
+                    self.undo(false);
+                }
+            }
             match self.screen {
+                Screen::Tree if esc && self.used_in.is_some() => self.used_in = None,
                 Screen::Tree if esc && self.selected.is_some() => self.selected = None,
                 Screen::Tree if mouse_back => self.leave_tree(sh),
                 Screen::Selection if mouse_back => sh.requests.push(Request::Home),
@@ -983,6 +1493,16 @@ impl Tool for IndustryTool {
             self.dialog = Dialog::NewPlan { search: String::new(), focus: true };
             ui.close();
         }
+        let tree = matches!(self.screen, Screen::Tree);
+        if ui.add_enabled(tree && self.can_undo(false), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() {
+            self.undo(false);
+            ui.close();
+        }
+        if ui.add_enabled(tree && self.can_undo(true), egui::Button::new("Redo").shortcut_text("Ctrl+Y")).clicked() {
+            self.undo(true);
+            ui.close();
+        }
+        ui.separator();
         if ui.add_enabled(matches!(self.screen, Screen::Tree), egui::Button::new("Plan selection")).clicked() {
             self.go(Go::Selection, sh);
             ui.close();

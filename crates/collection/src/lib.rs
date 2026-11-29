@@ -1,10 +1,9 @@
 //! Blueprint Collection: tabs, filters, a virtualised card grid with group headers, and a
 //! detail panel. The first tool on Slipway's hub, as its own crate (depends only on `slipway-core`).
 
-mod motifs;
 pub mod store;
 
-use self::motifs::{Motif, paint_motif, paint_sweep};
+use slipway_core::motifs::{Motif, paint_motif, paint_sweep};
 use self::store::{Collection, Edit, State};
 use slipway_core::tool::{Icon, Summary, Tone, Tool};
 use slipway_core::esi::{self, Account, SyncResult, SyncedOriginal};

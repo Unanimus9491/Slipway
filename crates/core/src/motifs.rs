@@ -1,7 +1,7 @@
-//! Card animations: the gold sweep on cards with running jobs, and the faint motif in a card's
-//! bottom-right corner showing the kind of job (cog, counter-rings, chevrons).
+//! Card animations: the gold sweep on cards with running jobs, and the faint motif showing the
+//! kind of job (cog, counter-rings, chevrons). Shared by Blueprint Collection and Industry Planner.
 
-use slipway_core::theme::*;
+use crate::theme::*;
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2, pos2, vec2};
 
 /// A soft diagonal band of light that sweeps across a card while one of its jobs is running.
@@ -44,26 +44,36 @@ pub enum Motif {
     Chevrons { clockwise: bool },
 }
 
-/// Radius of the motif. It's centred on the card's corner, so three quarters sit off the card.
-const MOTIF_R: f32 = 80.0;
+/// Radius of the motif on a Blueprint Collection card. It's centred on the card's corner, so three
+/// quarters sit off the card.
+pub const MOTIF_R: f32 = 80.0;
 /// About 10% opacity.
 const MOTIF_ALPHA: u8 = 26;
 const MOTIF_TURN_SECS: f32 = 20.0;
 
 /// Paints `motif` centred on `rect`'s bottom-right corner, turned for time `t` (seconds; 0 = still).
+/// For Blueprint Collection cards (radius [`MOTIF_R`], corner cut [`CUT`]).
 pub fn paint_motif(p: &egui::Painter, rect: Rect, motif: Motif, t: f32) {
-    p.add(egui::Shape::mesh(motif_mesh(card_style(), rect, motif, t)));
+    let style = card_style();
+    p.add(egui::Shape::mesh(motif_mesh(rect, rect.right_bottom(), MOTIF_R, corner_cut(style, 10.0, CUT), motif, t)));
 }
 
-fn motif_mesh(style: CardStyle, rect: Rect, motif: Motif, t: f32) -> egui::Mesh {
-    let mut m = MotifMesh::new(style, rect, pale_gold_a(MOTIF_ALPHA));
-    build_motif(&mut m, motif, t);
+/// Paints `motif` centred on `centre` with `radius`, clipped to a card `rect` drawn with
+/// `shape_fill(.., radius_px, cut_px, ..)` in the current card style.
+pub fn paint_motif_at(p: &egui::Painter, rect: Rect, centre: Pos2, radius: f32, corner: (f32, f32), motif: Motif, t: f32) {
+    let cut = corner_cut(card_style(), corner.0, corner.1);
+    p.add(egui::Shape::mesh(motif_mesh(rect, centre, radius, cut, motif, t)));
+}
+
+fn motif_mesh(rect: Rect, centre: Pos2, radius: f32, cut: f32, motif: Motif, t: f32) -> egui::Mesh {
+    let mut m = MotifMesh::new(rect, centre, cut, pale_gold_a(MOTIF_ALPHA));
+    build_motif(&mut m, motif, t, radius);
     m.mesh
 }
 
-fn build_motif(m: &mut MotifMesh, motif: Motif, t: f32) {
+fn build_motif(m: &mut MotifMesh, motif: Motif, t: f32, radius: f32) {
     let rot = t / MOTIF_TURN_SECS * std::f32::consts::TAU;
-    let u = MOTIF_R / 100.0; // shapes are designed on a radius of 100, as in the mockup
+    let u = radius / 100.0; // shapes are designed on a radius of 100, as in the mockup
     match motif {
         Motif::Cog => {
             let (tip, root, rim, hub, hole) = (96.0 * u, 80.0 * u, 58.0 * u, 22.0 * u, 10.0 * u);
@@ -148,23 +158,24 @@ struct MotifMesh {
     centre: Pos2,
     color: Color32,
     /// Keep points where `n · p <= d`.
-    planes: [(Vec2, f32); 5],
+    planes: [(Vec2, f32); 6],
 }
 
 impl MotifMesh {
-    fn new(style: CardStyle, rect: Rect, color: Color32) -> Self {
+    fn new(rect: Rect, centre: Pos2, cut: f32, color: Color32) -> Self {
         let r = rect.shrink(1.0);
-        let cut = corner_cut(style);
         Self {
             mesh: egui::Mesh::default(),
-            centre: rect.right_bottom(),
+            centre,
             color,
             planes: [
                 (vec2(-1.0, 0.0), -r.left()),
                 (vec2(1.0, 0.0), r.right()),
                 (vec2(0.0, -1.0), -r.top()),
                 (vec2(0.0, 1.0), r.bottom()),
+                // the two right-hand corners (a motif on the right edge reaches the top one)
                 (vec2(1.0, 1.0), rect.right() + rect.bottom() - cut),
+                (vec2(1.0, -1.0), rect.right() - rect.top() - cut),
             ],
         }
     }
@@ -198,11 +209,11 @@ impl MotifMesh {
     }
 }
 
-/// How far the card's bottom-right corner line, x + y = right + bottom − cut, sits in from the
-/// corner: the 45° edge in the industrial styles, and for Rounded the tangent at the middle of the
-/// 10 px arc (anything past it is under 1 px).
-fn corner_cut(style: CardStyle) -> f32 {
-    if style == CardStyle::Rounded { 10.0 * (2.0 - std::f32::consts::SQRT_2) } else { CUT }
+/// How far a card's corner line (e.g. x + y = right + bottom − cut) sits in from the corner, for a
+/// card drawn with corner `radius` (Rounded) or `cut` (the industrial styles): the 45° edge, or for
+/// Rounded the tangent at the middle of the arc (anything past it is under 1 px).
+fn corner_cut(style: CardStyle, radius: f32, cut: f32) -> f32 {
+    if style == CardStyle::Rounded { radius * (2.0 - std::f32::consts::SQRT_2) } else { cut }
 }
 
 /// Sutherland–Hodgman: clips a convex polygon to the half-planes `n · p <= d`.
@@ -232,7 +243,13 @@ fn clip_convex(pts: &[Pos2], planes: &[(Vec2, f32)]) -> Vec<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CARD_H, CARD_W};
+
+    const CARD_W: f32 = 300.0;
+    const CARD_H: f32 = 196.0;
+
+    fn motif_mesh_as(style: CardStyle, rect: Rect, motif: Motif, t: f32) -> egui::Mesh {
+        motif_mesh(rect, rect.right_bottom(), MOTIF_R, corner_cut(style, 10.0, CUT), motif, t)
+    }
 
     const ALL_MOTIFS: [Motif; 4] =
         [Motif::Cog, Motif::Rings, Motif::Chevrons { clockwise: true }, Motif::Chevrons { clockwise: false }];
@@ -259,10 +276,10 @@ mod tests {
         let rect = card_rect();
         let r = rect.shrink(1.0);
         for style in CardStyle::ALL {
-            let cut = corner_cut(style);
+            let cut = corner_cut(style, 10.0, CUT);
             for motif in ALL_MOTIFS {
                 for t in [0.0, 3.3, 7.9, 14.2] {
-                    let mesh = motif_mesh(style, rect, motif, t);
+                    let mesh = motif_mesh_as(style, rect, motif, t);
                     assert!(mesh.indices.len() >= 30, "{motif:?} in {style:?} drew almost nothing");
                     assert_eq!(mesh.indices.len() % 3, 0);
                     for v in &mesh.vertices {
@@ -282,11 +299,11 @@ mod tests {
     fn motifs_turn_over_time() {
         let rect = card_rect();
         for motif in ALL_MOTIFS {
-            let a: Vec<Pos2> = motif_mesh(CardStyle::Chamfered, rect, motif, 0.0).vertices.iter().map(|v| v.pos).collect();
-            let b: Vec<Pos2> = motif_mesh(CardStyle::Chamfered, rect, motif, 1.0).vertices.iter().map(|v| v.pos).collect();
+            let a: Vec<Pos2> = motif_mesh_as(CardStyle::Chamfered, rect, motif, 0.0).vertices.iter().map(|v| v.pos).collect();
+            let b: Vec<Pos2> = motif_mesh_as(CardStyle::Chamfered, rect, motif, 1.0).vertices.iter().map(|v| v.pos).collect();
             assert_ne!(a, b, "{motif:?} didn't move");
             // a full turn comes back to the start
-            let c: Vec<Pos2> = motif_mesh(CardStyle::Chamfered, rect, motif, MOTIF_TURN_SECS).vertices.iter().map(|v| v.pos).collect();
+            let c: Vec<Pos2> = motif_mesh_as(CardStyle::Chamfered, rect, motif, MOTIF_TURN_SECS).vertices.iter().map(|v| v.pos).collect();
             assert_eq!(a.len(), c.len());
             assert!(a.iter().zip(&c).all(|(p, q)| (*p - *q).length() < 0.05));
         }
@@ -296,9 +313,10 @@ mod tests {
     /// vertices line up). Positive = clockwise on screen.
     fn mean_turn(motif: Motif, t0: f32, t1: f32) -> f32 {
         let build = |t| {
-            let mut m = MotifMesh::new(CardStyle::Chamfered, card_rect(), Color32::WHITE);
-            m.planes = [(Vec2::ZERO, 1.0); 5]; // no clipping
-            build_motif(&mut m, motif, t);
+            let r = card_rect();
+            let mut m = MotifMesh::new(r, r.right_bottom(), CUT, Color32::WHITE);
+            m.planes = [(Vec2::ZERO, 1.0); 6]; // no clipping
+            build_motif(&mut m, motif, t, MOTIF_R);
             m
         };
         let (a, b) = (build(t0), build(t1));
@@ -328,15 +346,35 @@ mod tests {
         // Unclipped, one chevron's tip (the vertex furthest along its direction of travel)
         // should sit ahead of its tail ends, measured clockwise for ME and anticlockwise for TE.
         for (clockwise, sign) in [(true, 1.0), (false, -1.0)] {
-            let mut m = MotifMesh::new(CardStyle::Chamfered, card_rect(), Color32::WHITE);
-            m.planes = [(Vec2::ZERO, 1.0); 5];
-            build_motif(&mut m, Motif::Chevrons { clockwise }, 0.0);
+            let r = card_rect();
+            let mut m = MotifMesh::new(r, r.right_bottom(), CUT, Color32::WHITE);
+            m.planes = [(Vec2::ZERO, 1.0); 6];
+            build_motif(&mut m, Motif::Chevrons { clockwise }, 0.0, MOTIF_R);
             // first chevron = first 8 vertices (two quads), centred on angle 0 (pointing right)
             let first: Vec<Pos2> = m.mesh.vertices[..8].iter().map(|v| v.pos).collect();
             let along = |p: &Pos2| (p.y - m.centre.y) * sign; // at angle 0, travel is ±y
             let tip = first.iter().map(along).fold(f32::MIN, f32::max);
             let tails = along(&first[0]).max(along(&first[3]));
             assert!(tip > tails + 5.0, "chevron doesn't lead (clockwise={clockwise})");
+        }
+    }
+
+    #[test]
+    fn edge_motif_stays_inside_a_slim_card() {
+        // Compact planner card: 264 × 58, corners cut 8, motif on the right edge's middle.
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(264.0, 58.0));
+        for style in CardStyle::ALL {
+            let cut = corner_cut(style, 8.0, 8.0);
+            for motif in ALL_MOTIFS {
+                let mesh = motif_mesh(rect, rect.right_center(), 56.0, cut, motif, 2.0);
+                assert!(!mesh.indices.is_empty());
+                for v in &mesh.vertices {
+                    let p = v.pos;
+                    assert!(p.x + p.y <= rect.right() + rect.bottom() - cut + 1e-3);
+                    assert!(p.x - p.y <= rect.right() - rect.top() - cut + 1e-3, "{motif:?} pokes past the top corner");
+                    assert!(p.x >= rect.right() - 56.0 - 1e-3);
+                }
+            }
         }
     }
 }

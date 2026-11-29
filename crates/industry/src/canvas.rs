@@ -1,9 +1,10 @@
 //! The worktree canvas: lays the tree out right to left (final product on the right, inputs flowing
 //! in from the left, like EVE's industry window), and draws it with pan and zoom.
 
-use crate::plan::{Graph, Input, Node, Owned};
+use crate::plan::{BpKind, Graph, Input, Node, Owned};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 use slipway_core::icons::Icons;
+use slipway_core::motifs::{MOTIF_R, Motif, paint_motif_at, paint_sweep};
 use slipway_core::recipes::{Activity, Recipes};
 use slipway_core::theme::*;
 use slipway_core::widgets::*;
@@ -17,6 +18,47 @@ pub const NODE_H: f32 = 176.0;
 const COL_GAP: f32 = 70.0;
 
 const ME_BLUE: Color32 = Color32::from_rgb(0x7f, 0xb2, 0xe5);
+/// Radius of the job motif on Compact cards, centred on the card's right edge.
+const COMPACT_MOTIF_R: f32 = 56.0;
+
+/// A running EVE job on a stage's blueprint: the motif to draw and a line describing it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobInfo {
+    pub motif: Motif,
+    pub line: String,
+}
+
+/// The card badge for the stage's blueprint: BPO, BPC (with "!" if it has too few runs) or Sim.
+fn bp_badge(n: &Node, long: bool) -> (String, Color32) {
+    match &n.chosen {
+        Some(c) if c.kind == BpKind::Bpo => ("BPO".into(), GOLD),
+        Some(c) => {
+            let runs = c.runs.unwrap_or(0);
+            let warn = if runs < n.runs { " !" } else { "" };
+            if long { (format!("BPC · {} runs{warn}", thousands(runs)), GOLD_PALE) } else { (format!("BPC{warn}"), GOLD_PALE) }
+        }
+        None => ("Sim".into(), crate::SIM),
+    }
+}
+
+/// Built without a blueprint you own: simulated (manufacturing) or a formula you don't have (reaction).
+fn simulated(n: &Node) -> bool {
+    if n.recipe.activity == Activity::Reaction { n.owned == Owned::None } else { n.chosen.is_none() }
+}
+
+/// The gold sweep and the job's motif, drawn over a card's fill (under its text).
+fn paint_job(p: &egui::Painter, r: Rect, z: f32, job: &JobInfo, compact: bool, t: f32) {
+    let clip = p.with_clip_rect(r.shrink(1.0).intersect(p.clip_rect()));
+    if animations() {
+        paint_sweep(&clip, r, t);
+    }
+    let t = if animations() { t } else { 0.0 };
+    if compact {
+        paint_motif_at(&clip, r, r.right_center(), COMPACT_MOTIF_R * z, (8.0 * z, 8.0 * z), job.motif, t);
+    } else {
+        paint_motif_at(&clip, r, r.right_bottom(), MOTIF_R * z, (10.0 * z, CUT * z), job.motif, t);
+    }
+}
 
 /// Sizes of cards and their input tiles for one view type.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,7 +130,12 @@ pub enum Action {
     Select(String),
     /// Empty canvas clicked: close the pop-up.
     Deselect,
+    /// The "Used in…" box after the final product was clicked (its rect on screen).
+    UsedIn(Rect),
 }
+
+/// Gap between the final product's card and the "Used in…" box.
+const UP_GAP: f32 = 56.0;
 
 /// A block of input tiles: (stage index, top-left, tiles per row).
 type TileBlock = (usize, Pos2, usize);
@@ -308,10 +355,22 @@ pub fn show(
     icons: &mut Icons,
     view: &mut View,
     selected: Option<&str>,
+    jobs: &HashMap<u32, JobInfo>,
+    test: bool,
+    can_extend: bool,
+    used_in_open: bool,
 ) -> (Option<Action>, Option<Rect>) {
+    // (screenshot runs jump ahead so the sweep is mid-card)
+    let anim_t = ui.input(|i| i.time) as f32 + if test { 2.6 } else { 0.0 };
+    let mut animating = false;
     let rect = ui.available_rect_before_wrap();
     let bg = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
-    let (lay, g) = layout(graph, compact);
+    let (mut lay, g) = layout(graph, compact);
+    // room for the "Used in…" box after the final product
+    let up_size = if g.compact { vec2(40.0, 34.0) } else { vec2(64.0, 46.0) };
+    if can_extend {
+        lay.size.x += UP_GAP + up_size.x;
+    }
 
     // fit / pan / zoom
     if view.fit {
@@ -423,11 +482,16 @@ pub fn show(
         if !r.intersects(rect) {
             continue;
         }
-        let resp = ui.interact(r.intersect(rect), ui.scope_id().with(("node", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let mut resp = ui.interact(r.intersect(rect), ui.scope_id().with(("node", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let job = jobs.get(&node.recipe.blueprint_id).map(|j| (j, anim_t));
+        animating |= job.is_some() && animations() && !test;
         if g.compact {
-            draw_compact(&painter, r, z, node, i == 0, recipes, icons, resp.hovered(), is_sel);
+            draw_compact(&painter, r, z, node, i == 0, recipes, icons, resp.hovered(), is_sel, job);
+            if let Some((j, _)) = job {
+                resp = resp.on_hover_text(&j.line);
+            }
         } else {
-            draw_node(&painter, r, z, node, i == 0, recipes, icons, resp.hovered(), is_sel);
+            draw_node(&painter, r, z, node, i == 0, recipes, icons, resp.hovered(), is_sel, job);
         }
         if resp.clicked() {
             action = Some(Action::Select(node.path.clone()));
@@ -435,8 +499,39 @@ pub fn show(
     }
     if let Some(r) = lay.nodes.first().map(|p| world_rect(p.1, g.card)) {
         painter.text(r.left_top() - vec2(0.0, 8.0 * z), Align2::LEFT_BOTTOM, "OUTPUT", font_bold(10.5 * z), MUTED);
+        if can_extend {
+            // a dashed line out of the final product to a "+" box: pick something it's used in
+            let br = Rect::from_min_size(pos2(r.right() + UP_GAP * z, r.center().y - up_size.y / 2.0 * z), up_size * z);
+            let a = r.right_center();
+            painter.extend(Shape::dashed_line(&[a, br.left_center()], Stroke::new(2.0 * z.max(0.5), GOLD.gamma_multiply(0.55)), 6.0 * z, 5.0 * z));
+            let resp = ui.interact(br.intersect(rect), ui.scope_id().with("used_in"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let lit = resp.hovered() || used_in_open;
+            p_fill_up(&painter, br, z, lit);
+            painter.text(br.center(), Align2::CENTER_CENTER, "+", font(if g.compact { 18.0 } else { 24.0 } * z), GOLD);
+            painter.text(br.center_bottom() + vec2(0.0, 4.0 * z), Align2::CENTER_TOP, "Used in…", font_bold(10.5 * z), MUTED);
+            let resp = if used_in_open { resp } else { resp.on_hover_text("Pick an item this is used in, to make it the final product") };
+            if resp.clicked() {
+                action = Some(Action::UsedIn(br));
+            }
+        }
+    }
+    if animating {
+        ui.ctx().request_repaint();
     }
     (action, selected_rect)
+}
+
+/// The "Used in…" box: dashed gold outline, solid and lit while hovered or open.
+fn p_fill_up(p: &egui::Painter, r: Rect, z: f32, lit: bool) {
+    let fill = if lit { Color32::from_rgba_unmultiplied(0xFF, 0xAE, 0x00, 30) } else { Color32::from_rgba_unmultiplied(0xFF, 0xAE, 0x00, 10) };
+    p.rect_filled(r, 5.0 * z, fill);
+    if lit {
+        p.rect_stroke(r, 5.0 * z, Stroke::new(1.5, GOLD), egui::StrokeKind::Inside);
+    } else {
+        let b = r.shrink(0.75);
+        let pts = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()];
+        p.extend(Shape::dashed_line(&pts, Stroke::new(1.5, GOLD.gamma_multiply(0.8)), 5.0 * z, 4.0 * z));
+    }
 }
 
 fn icon(painter: &egui::Painter, r: Rect, type_id: u32, name: &str, icons: &mut Icons) {
@@ -495,8 +590,22 @@ fn draw_tile(p: &egui::Painter, r: Rect, z: f32, g: &Geo, input: &Input, recipes
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_node(p: &egui::Painter, r: Rect, z: f32, n: &Node, root: bool, recipes: &Recipes, icons: &mut Icons, hovered: bool, selected: bool) {
+fn draw_node(
+    p: &egui::Painter,
+    r: Rect,
+    z: f32,
+    n: &Node,
+    root: bool,
+    recipes: &Recipes,
+    icons: &mut Icons,
+    hovered: bool,
+    selected: bool,
+    job: Option<(&JobInfo, f32)>,
+) {
     shape_fill(p, r, 10.0 * z, CUT * z, CHARCOAL);
+    if let Some((j, t)) = job {
+        paint_job(p, r, z, j, false, t);
+    }
     let at = |x: f32, y: f32| r.min + vec2(x, y) * z;
     let name = recipes.name(n.product);
     icon(p, Rect::from_min_size(at(12.0, 12.0), Vec2::splat(34.0 * z)), n.product, name, icons);
@@ -531,10 +640,18 @@ fn draw_node(p: &egui::Painter, r: Rect, z: f32, n: &Node, root: bool, recipes: 
 
     // blueprint + ME/TE
     let by = NODE_H - 22.0;
-    let (badge, color) = match n.owned {
-        Owned::Original { .. } => ("BPO".to_string(), GOLD),
-        Owned::Copy { runs, .. } => (format!("BPC · {} runs", thousands(runs as u64)), GOLD_PALE),
-        Owned::None => ("No blueprint".to_string(), MUTED),
+    if let Some((j, _)) = job {
+        let line = elide(p, &j.line, font(11.0 * z), (NODE_W - 24.0) * z);
+        p.text(at(12.0, by - 20.0), Align2::LEFT_CENTER, line, font(11.0 * z), GOLD_PALE);
+    }
+    let (badge, color) = if n.recipe.activity == Activity::Reaction {
+        match n.owned {
+            Owned::Original { .. } => ("BPO".to_string(), GOLD),
+            Owned::Copy { runs, .. } => (format!("BPC · {} runs", thousands(runs as u64)), GOLD_PALE),
+            Owned::None => ("Sim".to_string(), crate::SIM),
+        }
+    } else {
+        bp_badge(n, true)
     };
     let g = p.layout_no_wrap(badge, font_bold(10.5 * z), color);
     let br = Rect::from_min_size(at(12.0, by - 9.0), g.size() + vec2(12.0, 6.0) * z);
@@ -559,18 +676,32 @@ fn draw_node(p: &egui::Painter, r: Rect, z: f32, n: &Node, root: bool, recipes: 
     } else if root {
         (2.0, GOLD)
     } else if hovered {
-        (1.5, GOLD_PALE)
+        (1.5, if simulated(n) { crate::SIM } else { GOLD_PALE })
     } else {
-        (1.2, pale_gold_a(115))
+        (1.2, if simulated(n) { crate::SIM.gamma_multiply(0.55) } else { pale_gold_a(115) })
     };
     shape_stroke(p, r, 10.0 * z, CUT * z, Stroke::new(w, c));
 }
 
 /// The slim card used by the Compact view: icon, name, activity and runs, and how many are needed.
 #[allow(clippy::too_many_arguments)]
-fn draw_compact(p: &egui::Painter, r: Rect, z: f32, n: &Node, root: bool, recipes: &Recipes, icons: &mut Icons, hovered: bool, selected: bool) {
+fn draw_compact(
+    p: &egui::Painter,
+    r: Rect,
+    z: f32,
+    n: &Node,
+    root: bool,
+    recipes: &Recipes,
+    icons: &mut Icons,
+    hovered: bool,
+    selected: bool,
+    job: Option<(&JobInfo, f32)>,
+) {
     let cw = COMPACT.card.x;
     shape_fill(p, r, 8.0 * z, 8.0 * z, CHARCOAL);
+    if let Some((j, t)) = job {
+        paint_job(p, r, z, j, true, t);
+    }
     let at = |x: f32, y: f32| r.min + vec2(x, y) * z;
     let name = recipes.name(n.product);
     icon(p, Rect::from_min_size(at(10.0, 13.0), Vec2::splat(32.0 * z)), n.product, name, icons);
@@ -580,24 +711,28 @@ fn draw_compact(p: &egui::Painter, r: Rect, z: f32, n: &Node, root: bool, recipe
     p.galley(at(cw - 10.0 - qw, 29.0) - vec2(0.0, qg.size().y / 2.0), qg, GOLD_PALE);
     let text_w = (cw - 51.0 - qw - 18.0) * z;
     p.text(at(51.0, 21.0), Align2::LEFT_CENTER, elide(p, name, font_bold(12.5 * z), text_w), font_bold(12.5 * z), TEXT);
-    let act = if n.recipe.activity == Activity::Reaction { "Reaction" } else { "Manufacturing" };
+    // short activity names, so the line fits beside a long product name
+    let act = if n.recipe.activity == Activity::Reaction { "Reac" } else { "Manu" };
     let runs = format!("{} run{}", thousands(n.runs), if n.runs == 1 { "" } else { "s" });
-    let mut sub = format!("{act} · {runs}");
-    let (badge, bc) = match n.owned {
-        Owned::Original { .. } => (" · BPO", GOLD),
-        Owned::Copy { .. } => (" · BPC", GOLD_PALE),
-        Owned::None => ("", MUTED),
+    let sub = format!("{act} · {runs}");
+    let (badge, bc) = if n.recipe.activity == Activity::Reaction {
+        match n.owned {
+            Owned::Original { .. } => (" · BPO".to_string(), GOLD),
+            Owned::Copy { .. } => (" · BPC".to_string(), GOLD_PALE),
+            Owned::None => (" · Sim".to_string(), crate::SIM),
+        }
+    } else {
+        let (b, c) = bp_badge(n, false);
+        (format!(" · {b}"), c)
     };
-    // the subtitle in muted text, with the blueprint badge (if any) in its colour after it
-    let full = format!("{sub}{badge}");
-    let fits = p.layout_no_wrap(full.clone(), font(11.0 * z), MUTED).size().x <= text_w;
-    if !fits {
-        sub = elide(p, &full, font(11.0 * z), text_w);
-    }
+    // the subtitle in muted text, then the blueprint badge in its colour: the badge always shows,
+    // the rest is shortened to make room for it
+    let bw = if badge.is_empty() { 0.0 } else { p.layout_no_wrap(badge.clone(), font_bold(11.0 * z), bc).size().x };
+    let sub = elide(p, &sub, font(11.0 * z), (text_w - bw).max(0.0));
     let sg = p.layout_no_wrap(sub, font(11.0 * z), MUTED);
     let sw = sg.size().x;
     p.galley(at(51.0, 38.0) - vec2(0.0, sg.size().y / 2.0), sg, MUTED);
-    if fits && !badge.is_empty() {
+    if !badge.is_empty() {
         p.text(at(51.0, 38.0) + vec2(sw, 0.0), Align2::LEFT_CENTER, badge, font_bold(11.0 * z), bc);
     }
     let (w, c) = if selected {
@@ -605,9 +740,9 @@ fn draw_compact(p: &egui::Painter, r: Rect, z: f32, n: &Node, root: bool, recipe
     } else if root {
         (2.0, GOLD)
     } else if hovered {
-        (1.5, GOLD_PALE)
+        (1.5, if simulated(n) { crate::SIM } else { GOLD_PALE })
     } else {
-        (1.2, pale_gold_a(115))
+        (1.2, if simulated(n) { crate::SIM.gamma_multiply(0.55) } else { pale_gold_a(115) })
     };
     shape_stroke(p, r, 8.0 * z, 8.0 * z, Stroke::new(w, c));
 }
@@ -631,6 +766,8 @@ mod tests {
             te: 0,
             time: 1.0,
             owned: Owned::None,
+            chosen: None,
+            fallback: false,
             inputs: (0..inputs)
                 .map(|i| Input { type_id: i as u32, qty: 1, path: format!("{path}>{i}"), buildable: false, as_input: false, owned: Owned::None })
                 .collect(),

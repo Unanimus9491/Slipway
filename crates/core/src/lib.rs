@@ -6,6 +6,7 @@ pub mod esi;
 pub mod gamedata;
 pub mod icons;
 pub mod instance;
+pub mod motifs;
 pub mod recipes;
 pub mod settings;
 pub mod shared;

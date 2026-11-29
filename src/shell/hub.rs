@@ -44,6 +44,7 @@ pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usi
         .frame(egui::Frame::new().fill(GROUND).inner_margin(egui::Margin { left: 16, right: 16, top: 6, bottom: 0 }))
         .show(ui, |ui| {
             sh.update_banner(ui);
+            donate_note(ui);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 24 }).show(ui, |ui| {
                     header(ui);
@@ -56,6 +57,24 @@ pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usi
             });
         });
     open
+}
+
+/// A small line pinned to the bottom of the hub, asking for ISK donations.
+fn donate_note(ui: &mut Ui) {
+    egui::Panel::bottom("hub_donate").resizable(false).show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 10))).show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                let f = font(11.5);
+                let parts = [("If you find Slipway helpful, consider donating ISK to ", MUTED), ("Unanimus", GOLD_PALE), (" in game. o7", MUTED)];
+                let w: f32 = parts.iter().map(|(t, c)| ui.painter().layout_no_wrap(t.to_string(), f.clone(), *c).size().x).sum();
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (t, c) in parts {
+                    ui.label(egui::RichText::new(t).font(f.clone()).color(c));
+                }
+            });
+        });
+    });
 }
 
 fn header(ui: &mut Ui) {

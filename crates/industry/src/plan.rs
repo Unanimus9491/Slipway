@@ -2,7 +2,7 @@
 //! and the maths that turns that into runs, materials and job time down the whole chain.
 
 use serde::{Deserialize, Serialize};
-use slipway_core::esi::SyncedCopy;
+use slipway_core::esi::{SyncedCopy, SyncedOriginal};
 use slipway_core::recipes::{Activity, Recipe, Recipes};
 use slipway_core::shared::{PlanRef, PlansView};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,12 +26,16 @@ pub struct Plan {
     /// Inputs that were built and then set back to bought with "As Input".
     #[serde(default)]
     pub as_input: BTreeSet<String>,
-    /// Material efficiency chosen per product (overrides what's owned).
+    /// Material efficiency chosen per product (used when the product's blueprint is simulated).
     #[serde(default)]
     pub me: BTreeMap<u32, u8>,
-    /// Time efficiency chosen per product (overrides what's owned).
+    /// Time efficiency chosen per product (used when the product's blueprint is simulated).
     #[serde(default)]
     pub te: BTreeMap<u32, u8>,
+    /// The blueprint chosen per product. Missing = your best one (or Sim if you own none, or if
+    /// ME/TE were changed by hand before blueprints could be chosen).
+    #[serde(default)]
+    pub bp: BTreeMap<u32, BpChoice>,
     /// Unix time of the last change.
     #[serde(default)]
     pub edited: i64,
@@ -48,6 +52,7 @@ impl Plan {
             as_input: BTreeSet::new(),
             me: BTreeMap::new(),
             te: BTreeMap::new(),
+            bp: BTreeMap::new(),
             edited: now,
         }
     }
@@ -122,10 +127,85 @@ impl Plan {
         self.as_input.clear();
     }
 
+    /// Extend upwards: `product` (made from the current final product) becomes the final product,
+    /// making `qty`; the current chain is kept as a built stage under it.
+    pub fn extend_up(&mut self, product: u32, qty: u64) {
+        let old = self.root_path();
+        let pre = |p: &String| format!("{product}>{p}");
+        self.expanded = self.expanded.iter().map(pre).collect();
+        self.as_input = self.as_input.iter().map(pre).collect();
+        self.expanded.insert(format!("{product}>{old}"));
+        self.product_id = product;
+        self.qty = qty.max(1);
+    }
+
+    /// "Make this the final output": the stage at `paths` (one path, or every place a merged item
+    /// is built) becomes the final product making `qty`, keeping only its own branch(es).
+    pub fn reroot(&mut self, paths: &[String], product: u32, qty: u64) {
+        let keep = |set: &BTreeSet<String>| -> BTreeSet<String> {
+            let mut out = BTreeSet::new();
+            for p in paths {
+                let below = format!("{p}>");
+                for e in set.iter().filter(|e| e.starts_with(&below)) {
+                    out.insert(format!("{product}>{}", &e[below.len()..]));
+                }
+            }
+            out
+        };
+        self.expanded = keep(&self.expanded);
+        self.as_input = keep(&self.as_input);
+        self.product_id = product;
+        self.qty = qty.max(1);
+    }
+
+    /// Every built path that ends in `item` (where a merged stage is built).
+    pub fn built_paths_of(&self, item: u32) -> Vec<String> {
+        let id = item.to_string();
+        let mut v: Vec<String> = self.expanded.iter().filter(|p| p.rsplit('>').next() == Some(id.as_str())).cloned().collect();
+        if self.product_id == item {
+            v.insert(0, self.root_path());
+        }
+        v
+    }
+
+    /// Steps from the final product to the deepest built stage.
+    pub fn depth(&self) -> usize {
+        self.expanded.iter().map(|p| p.matches('>').count()).max().unwrap_or(0)
+    }
+
     /// Number of stages built besides the final product.
     pub fn built_stages(&self) -> usize {
         self.expanded.len()
     }
+}
+
+/// Items whose recipe (the one the planner uses for them) needs `product`, with how many one run
+/// uses. Leaves out anything already in the plan (it would loop) and anything past the depth limit.
+pub fn users_of(plan: &Plan, recipes: &Recipes) -> Vec<(u32, u32)> {
+    if plan.depth() + 1 >= MAX_DEPTH {
+        return Vec::new();
+    }
+    let product = plan.product_id;
+    let in_plan = |t: u32| t == product || plan.expanded.iter().any(|p| in_path(p, t));
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for r in &recipes.recipes {
+        let Some(&(_, qty)) = r.materials.iter().find(|(m, _)| *m == product) else { continue };
+        if in_plan(r.product_id) || out.iter().any(|(t, _)| *t == r.product_id) {
+            continue;
+        }
+        if recipes.for_product(r.product_id).is_some_and(|used| used.blueprint_id == r.blueprint_id) {
+            out.push((r.product_id, qty));
+        }
+    }
+    out.sort_by(|a, b| recipes.name(a.0).cmp(recipes.name(b.0)));
+    out
+}
+
+/// How many of `product` to make so that `have` of the current final product gets used up, at
+/// `per_run` of it per run (rounded down, at least one run).
+pub fn qty_to_use_up(have: u64, per_run: u32, recipes: &Recipes, product: u32) -> u64 {
+    let runs = (have / per_run.max(1) as u64).max(1);
+    runs * recipes.for_product(product).map_or(1, |r| r.product_qty.max(1) as u64)
 }
 
 fn in_path(path: &str, type_id: u32) -> bool {
@@ -150,13 +230,84 @@ pub enum Owned {
     None,
 }
 
-/// What you own, from Blueprint Collection (originals) and EVE sync (copies), by blueprint type.
+/// Original or copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BpKind {
+    Bpo,
+    Bpc,
+}
+
+impl BpKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BpKind::Bpo => "BPO",
+            BpKind::Bpc => "BPC",
+        }
+    }
+}
+
+/// One blueprint you own that a stage could be built with (identical copies are grouped).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BpOption {
+    pub kind: BpKind,
+    /// Who holds it, or "Collection" for an original ticked by hand in Blueprint Collection.
+    pub character: String,
+    pub me: u8,
+    pub te: u8,
+    /// Copies: runs left across the group.
+    pub runs: Option<u64>,
+}
+
+impl BpOption {
+    pub fn matches(&self, c: &BpChoice) -> bool {
+        matches!(c, BpChoice::Owned { kind, character, me, te } if *kind == self.kind && *character == self.character && *me == self.me && *te == self.te)
+    }
+
+    pub fn choice(&self) -> BpChoice {
+        BpChoice::Owned { kind: self.kind, character: self.character.clone(), me: self.me, te: self.te }
+    }
+}
+
+/// The blueprint picked for a product in a plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BpChoice {
+    /// No blueprint: ME/TE set by hand (`Plan::me` / `Plan::te`).
+    Sim,
+    /// A blueprint you own, by kind, holder and research (EVE doesn't give us a stable item ID).
+    Owned { kind: BpKind, character: String, me: u8, te: u8 },
+}
+
+/// What you own, from Blueprint Collection (originals) and EVE sync (originals per character and
+/// copies), by blueprint type.
 pub struct Ownership<'a> {
     pub originals: &'a HashMap<u32, (u8, u8)>,
     pub copies: &'a HashMap<u32, Vec<SyncedCopy>>,
+    pub details: &'a HashMap<u32, Vec<SyncedOriginal>>,
 }
 
 impl Ownership<'_> {
+    /// Every blueprint you own of this type, best first: originals (by ME, then TE), then copies.
+    pub fn options(&self, blueprint_id: u32) -> Vec<BpOption> {
+        let mut v: Vec<BpOption> = Vec::new();
+        for d in self.details.get(&blueprint_id).into_iter().flatten() {
+            v.push(BpOption { kind: BpKind::Bpo, character: d.character.clone(), me: d.me, te: d.te, runs: None });
+        }
+        if v.is_empty()
+            && let Some(&(me, te)) = self.originals.get(&blueprint_id)
+        {
+            v.push(BpOption { kind: BpKind::Bpo, character: "Collection".into(), me, te, runs: None });
+        }
+        for c in self.copies.get(&blueprint_id).into_iter().flatten() {
+            let runs = c.runs as u64 * c.count.max(1) as u64;
+            match v.iter_mut().find(|o| o.kind == BpKind::Bpc && o.character == c.character && o.me == c.me && o.te == c.te) {
+                Some(o) => o.runs = Some(o.runs.unwrap_or(0) + runs),
+                None => v.push(BpOption { kind: BpKind::Bpc, character: c.character.clone(), me: c.me, te: c.te, runs: Some(runs) }),
+            }
+        }
+        v.sort_by(|a, b| (a.kind as u8).cmp(&(b.kind as u8)).then(b.me.cmp(&a.me)).then(b.te.cmp(&a.te)).then_with(|| a.character.cmp(&b.character)));
+        v
+    }
+
     pub fn of(&self, blueprint_id: u32) -> Owned {
         if let Some(&(me, te)) = self.originals.get(&blueprint_id) {
             return Owned::Original { me, te };
@@ -184,6 +335,10 @@ pub struct Node {
     pub made: u64,
     pub me: u8,
     pub te: u8,
+    /// The blueprint it's built with; None = simulated (ME/TE set by hand).
+    pub chosen: Option<BpOption>,
+    /// The blueprint saved for this item wasn't found (e.g. after a sync), so the best one is used.
+    pub fallback: bool,
     /// Seconds, after time efficiency.
     pub time: f64,
     pub owned: Owned,
@@ -225,13 +380,16 @@ pub fn tree(plan: &Plan, recipes: &Recipes, own: &Ownership) -> Option<Node> {
 /// A stage with its runs, ME/TE and time worked out, but no inputs yet.
 fn stage(plan: &Plan, recipes: &Recipes, own: &Ownership, product: u32, need: u64, path: String) -> Option<Node> {
     let r = recipes.for_product(product)?.clone();
-    let owned = own.of(r.blueprint_id);
-    let (me, te) = match (r.activity, owned) {
+    let (chosen, fallback) = choose(plan, product, own.options(r.blueprint_id));
+    let owned = match &chosen {
+        Some(o) if o.kind == BpKind::Bpo => Owned::Original { me: o.me, te: o.te },
+        Some(o) => Owned::Copy { me: o.me, te: o.te, runs: o.runs.unwrap_or(0).min(u32::MAX as u64) as u32 },
+        None => Owned::None,
+    };
+    let (me, te) = match (r.activity, &chosen) {
         (Activity::Reaction, _) => (0, 0), // formulas can't be researched
-        (_, Owned::Original { me, te } | Owned::Copy { me, te, .. }) => {
-            (plan.me.get(&product).copied().unwrap_or(me), plan.te.get(&product).copied().unwrap_or(te))
-        }
-        (_, Owned::None) => (plan.me.get(&product).copied().unwrap_or(0), plan.te.get(&product).copied().unwrap_or(0)),
+        (_, Some(o)) => (o.me, o.te),
+        (_, None) => (plan.me.get(&product).copied().unwrap_or(0), plan.te.get(&product).copied().unwrap_or(0)),
     };
     let runs = need.div_ceil(r.product_qty.max(1) as u64);
     Some(Node {
@@ -243,11 +401,32 @@ fn stage(plan: &Plan, recipes: &Recipes, own: &Ownership, product: u32, need: u6
         te,
         time: job_time(r.time, runs, te),
         owned,
+        chosen,
+        fallback,
         inputs: Vec::new(),
         kids: Vec::new(),
         path,
         recipe: r,
     })
+}
+
+/// The blueprint a product is built with: the saved choice, else your best one. A saved blueprint
+/// that's gone falls back to the best (second value true). No saved choice but ME/TE changed by hand
+/// (plans from before blueprints could be chosen) means Sim, so the numbers don't change.
+pub fn choose(plan: &Plan, product: u32, options: Vec<BpOption>) -> (Option<BpOption>, bool) {
+    match plan.bp.get(&product) {
+        Some(BpChoice::Sim) => (None, false),
+        Some(c @ BpChoice::Owned { .. }) => match options.iter().find(|o| o.matches(c)) {
+            Some(o) => (Some(o.clone()), false),
+            None => {
+                let best = options.into_iter().next();
+                let fell = best.is_some();
+                (best, fell)
+            }
+        },
+        None if plan.me.contains_key(&product) || plan.te.contains_key(&product) => (None, false),
+        None => (options.into_iter().next(), false),
+    }
 }
 
 fn build(plan: &Plan, recipes: &Recipes, own: &Ownership, product: u32, need: u64, path: String, depth: usize) -> Option<Node> {
@@ -485,7 +664,7 @@ mod tests {
     #[test]
     fn collapsed_tree_buys_everything() {
         let (o, c) = nothing_owned();
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         let plan = Plan::new(1, WIDGET, "Widget × 5".into(), 5, 0);
         let t = tree(&plan, &recipes(), &own).unwrap();
         assert_eq!((t.runs, t.made, t.me), (5, 5, 0));
@@ -499,7 +678,7 @@ mod tests {
     #[test]
     fn expanding_multiplies_down_the_chain() {
         let (o, c) = nothing_owned();
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         let rec = recipes();
         let mut plan = Plan::new(1, WIDGET, "w".into(), 5, 0);
         plan.expand_all(&rec);
@@ -526,7 +705,7 @@ mod tests {
     #[test]
     fn as_input_collapses_a_branch() {
         let (o, c) = nothing_owned();
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         let rec = recipes();
         let mut plan = Plan::new(1, WIDGET, "w".into(), 5, 0);
         plan.expand_all(&rec);
@@ -555,7 +734,7 @@ mod tests {
                 SyncedCopy { character: "B".into(), me: 10, te: 4, runs: 3, count: 1 },
             ],
         );
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         assert_eq!(own.of(1001), Owned::Original { me: 10, te: 20 });
         assert_eq!(own.of(2001), Owned::Copy { me: 10, te: 4, runs: 13 });
         assert_eq!(own.of(3001), Owned::None);
@@ -587,7 +766,7 @@ mod tests {
     #[test]
     fn te_override_changes_time() {
         let (o, c) = nothing_owned();
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         let mut plan = Plan::new(1, WIDGET, "w".into(), 5, 0);
         plan.te.insert(WIDGET, 20);
         let t = tree(&plan, &recipes(), &own).unwrap();
@@ -615,7 +794,7 @@ mod tests {
     #[test]
     fn merging_adds_up_shared_items() {
         let (o, c) = nothing_owned();
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         let rec = shared_recipes();
         let mut plan = Plan::new(1, WIDGET, "w".into(), 1, 0);
         plan.expand_all(&rec);
@@ -638,7 +817,7 @@ mod tests {
     #[test]
     fn item_wide_actions() {
         let (o, c) = nothing_owned();
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         let rec = shared_recipes();
         let mut plan = Plan::new(1, WIDGET, "w".into(), 1, 0);
         plan.expand(&format!("{WIDGET}>4000"));
@@ -654,7 +833,7 @@ mod tests {
     #[test]
     fn plans_view_lists_final_and_built_stages() {
         let (o, c) = nothing_owned();
-        let own = Ownership { originals: &o, copies: &c };
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
         let r = recipes();
         // Plan 1 builds the gear stage (but buys the alloy); plan 2 makes gears; plan 3 builds nothing.
         let mut a = Plan::new(1, WIDGET, "Widgets".into(), 5, 100);
@@ -668,5 +847,106 @@ mod tests {
         assert_eq!(ids(1001), vec![(3, true), (1, true)], "both widget plans, newest first");
         assert_eq!(ids(2001), vec![(2, true), (1, false)], "final first, then the built stage; As Input doesn't count");
         assert_eq!(ids(3001), vec![], "alloy is only bought");
+    }
+
+    fn orig(character: &str, me: u8, te: u8) -> SyncedOriginal {
+        SyncedOriginal { character: character.into(), me, te, count: 1 }
+    }
+
+    fn copy(character: &str, me: u8, te: u8, runs: u32, count: u32) -> SyncedCopy {
+        SyncedCopy { character: character.into(), me, te, runs, count }
+    }
+
+    #[test]
+    fn options_list_originals_then_copies_best_first() {
+        let o = HashMap::from([(1001, (10, 20))]);
+        let d = HashMap::from([(1001, vec![orig("Alt", 8, 14), orig("Main", 10, 20)])]);
+        let c = HashMap::from([(1001, vec![copy("Alt", 10, 20, 10, 3), copy("Alt", 10, 20, 5, 1), copy("Hauler", 9, 18, 400, 1)])]);
+        let own = Ownership { originals: &o, copies: &c, details: &d };
+        let v = own.options(1001);
+        let got: Vec<_> = v.iter().map(|x| (x.kind, x.character.as_str(), x.me, x.te, x.runs)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (BpKind::Bpo, "Main", 10, 20, None),
+                (BpKind::Bpo, "Alt", 8, 14, None),
+                (BpKind::Bpc, "Alt", 10, 20, Some(35)), // identical copies grouped: 10×3 + 5
+                (BpKind::Bpc, "Hauler", 9, 18, Some(400)),
+            ]
+        );
+        // a hand-ticked original only shows when nothing synced
+        let none = HashMap::new();
+        let own = Ownership { originals: &o, copies: &none, details: &HashMap::new() };
+        assert_eq!(own.options(1001)[0].character, "Collection");
+    }
+
+    #[test]
+    fn choosing_a_blueprint() {
+        let o = HashMap::new();
+        let d = HashMap::from([(1001, vec![orig("Main", 10, 20), orig("Alt", 6, 12)])]);
+        let c = HashMap::from([(1001, vec![copy("Alt", 4, 8, 50, 1)])]);
+        let own = Ownership { originals: &o, copies: &c, details: &d };
+        let r = recipes();
+        let mut plan = Plan::new(1, WIDGET, "W".into(), 10, 0);
+        // default: the best one, locked
+        let t = tree(&plan, &r, &own).unwrap();
+        assert_eq!((t.me, t.te, t.chosen.as_ref().map(|c| c.character.as_str())), (10, 20, Some("Main")));
+        // pick the copy
+        let alt_copy = own.options(1001).into_iter().find(|x| x.kind == BpKind::Bpc).unwrap();
+        plan.bp.insert(WIDGET, alt_copy.choice());
+        let t = tree(&plan, &r, &own).unwrap();
+        assert_eq!((t.me, t.te, t.fallback), (4, 8, false));
+        assert_eq!(t.owned, Owned::Copy { me: 4, te: 8, runs: 50 });
+        // Sim: hand-set values (0 / 0 until set), and they're kept while a blueprint is picked
+        plan.bp.insert(WIDGET, BpChoice::Sim);
+        assert_eq!(tree(&plan, &r, &own).map(|t| (t.me, t.te, t.chosen.is_none())), Some((0, 0, true)));
+        plan.me.insert(WIDGET, 7);
+        plan.te.insert(WIDGET, 14);
+        assert_eq!(tree(&plan, &r, &own).map(|t| (t.me, t.te)), Some((7, 14)));
+        plan.bp.insert(WIDGET, alt_copy.choice());
+        assert_eq!(tree(&plan, &r, &own).map(|t| (t.me, t.te)), Some((4, 8)));
+        plan.bp.insert(WIDGET, BpChoice::Sim);
+        assert_eq!(tree(&plan, &r, &own).map(|t| (t.me, t.te)), Some((7, 14)));
+        // a saved blueprint that's gone falls back to the best
+        plan.bp.insert(WIDGET, BpChoice::Owned { kind: BpKind::Bpo, character: "Sold".into(), me: 10, te: 20 });
+        let t = tree(&plan, &r, &own).unwrap();
+        assert_eq!((t.me, t.fallback), (10, true));
+        // older plans: ME/TE changed by hand with no choice saved = Sim with those numbers
+        plan.bp.clear();
+        assert_eq!(tree(&plan, &r, &own).map(|t| (t.me, t.te, t.chosen.is_none())), Some((7, 14, true)));
+        // not owned: always simulated
+        let empty = HashMap::new();
+        let none = Ownership { originals: &empty, copies: &HashMap::new(), details: &HashMap::new() };
+        let fresh = Plan::new(2, WIDGET, "W".into(), 1, 0);
+        assert_eq!(tree(&fresh, &r, &none).map(|t| (t.me, t.chosen.is_none())), Some((0, true)));
+    }
+
+    #[test]
+    fn extending_upwards_and_back() {
+        let (o, c) = nothing_owned();
+        let own = Ownership { originals: &o, copies: &c, details: &HashMap::new() };
+        let r = recipes();
+        // a plan making 30 gears (alloy built), extended up to widgets (3 gears per run)
+        let mut plan = Plan::new(1, GEAR, "Gears".into(), 30, 0);
+        plan.expand(&format!("{GEAR}>{ALLOY}"));
+        assert_eq!(users_of(&plan, &r), vec![(WIDGET, 3)]);
+        let qty = qty_to_use_up(plan.qty, 3, &r, WIDGET);
+        assert_eq!(qty, 10);
+        plan.extend_up(WIDGET, qty);
+        assert_eq!(plan.product_id, WIDGET);
+        assert!(plan.expanded.contains(&format!("{WIDGET}>{GEAR}")));
+        assert!(plan.expanded.contains(&format!("{WIDGET}>{GEAR}>{ALLOY}")));
+        let t = tree(&plan, &r, &own).unwrap();
+        assert_eq!(t.kids.len(), 1, "gears still built");
+        assert_eq!(t.kids[0].kids.len(), 1, "alloy still built");
+        // nothing above widgets, and gears aren't offered again
+        assert!(users_of(&plan, &r).is_empty());
+        // back down: make gears the final output again, keeping its branch
+        let paths = vec![format!("{WIDGET}>{GEAR}")];
+        let need = t.kids[0].need;
+        plan.reroot(&paths, GEAR, need);
+        assert_eq!((plan.product_id, plan.qty), (GEAR, 30));
+        assert_eq!(plan.expanded, BTreeSet::from([format!("{GEAR}>{ALLOY}")]));
+        assert_eq!(plan.built_paths_of(ALLOY), vec![format!("{GEAR}>{ALLOY}")]);
     }
 }
