@@ -347,6 +347,13 @@ fn add_chip(ui: &mut Ui, label: &str) -> egui::Response {
 pub struct Link {
     pub title: String,
     pub url: String,
+    /// Draw the site's icon in Solus Gold (default), else in its own colours.
+    #[serde(default = "yes")]
+    pub gold: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Every link button is the same size, like a character chip.
@@ -368,6 +375,7 @@ struct LinkDialog {
     editing: Option<usize>,
     title: String,
     url: String,
+    gold: bool,
     focus: bool,
 }
 
@@ -388,7 +396,7 @@ impl HubState {
         let saved = sh.settings.get::<Vec<Link>>("hub_links");
         let first_run = saved.is_none();
         // Janice is the example, added on first run only (so removing it sticks)
-        let links = saved.unwrap_or_else(|| vec![Link { title: "Janice".into(), url: "https://janice.e-351.com".into() }]);
+        let links = saved.unwrap_or_else(|| vec![Link { title: "Janice".into(), url: "https://janice.e-351.com".into(), gold: true }]);
         let state = Self { links, icons: Icons::new(sh.dir.join("icons"), sh.ctx.clone()), dialog: None, drag: None, test: sh.test };
         if first_run && !sh.test {
             state.save(sh);
@@ -414,7 +422,7 @@ fn links(ui: &mut Ui, sh: &mut Shared, st: &mut HubState) {
         let pointer = ui.input(|i| i.pointer.interact_pos());
         for i in 0..st.links.len() {
             let link = st.links[i].clone();
-            let icon = if st.test { None } else { st.icons.site(&link.url).cloned() };
+            let icon = if st.test { None } else { st.icons.site(&link.url, link.gold).cloned() };
             let resp = link_card(ui, &link, icon.as_ref(), st.drag == Some(i), st.test);
             rects.push(resp.rect);
             if resp.drag_started() {
@@ -443,7 +451,7 @@ fn links(ui: &mut Ui, sh: &mut Shared, st: &mut HubState) {
             dropped = drop_target(&rects, p).map(|to| (from, to));
         }
         if add_chip_w(ui, "+ Add link", LINK_W).clicked() {
-            st.dialog = Some(LinkDialog { editing: None, title: String::new(), url: String::new(), focus: true });
+            st.dialog = Some(LinkDialog { editing: None, title: String::new(), url: String::new(), gold: true, focus: true });
         }
         if st.links.is_empty() {
             ui.label(egui::RichText::new("Buttons for websites you use, like Janice").color(MUTED).font(font(12.0)));
@@ -467,7 +475,7 @@ fn links(ui: &mut Ui, sh: &mut Shared, st: &mut HubState) {
     }
     if let Some(i) = edit {
         let l = &st.links[i];
-        st.dialog = Some(LinkDialog { editing: Some(i), title: l.title.clone(), url: l.url.clone(), focus: true });
+        st.dialog = Some(LinkDialog { editing: Some(i), title: l.title.clone(), url: l.url.clone(), gold: l.gold, focus: true });
     }
     if let Some(i) = remove {
         st.links.remove(i);
@@ -502,7 +510,7 @@ fn link_card(ui: &mut Ui, link: &Link, icon: Option<&TextureHandle>, dragging: b
             p.image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
         None => {
-            p.text(ir.center(), Align2::CENTER_CENTER, "↗", font_bold(14.0), GOLD_PALE);
+            p.text(ir.center(), Align2::CENTER_CENTER, "↗", font_bold(14.0), GOLD);
         }
     }
     let area = Rect::from_min_max(pos2(ir.right() + 9.0, rect.top() + 2.0), pos2(rect.right() - 12.0, rect.bottom() - 2.0));
@@ -544,7 +552,8 @@ fn link_dialog(ctx: &egui::Context, sh: &mut Shared, st: &mut HubState) {
         let u = ui.add(egui::TextEdit::singleline(&mut d.url).hint_text("e.g. https://janice.e-351.com").desired_width(f32::INFINITY));
         let bad = !d.url.trim().is_empty() && !valid_url(&d.url);
         ui.label(egui::RichText::new(if bad { "That doesn't look like a web address." } else { " " }).color(MISSING_WARN).font(font(11.5)));
-        ui.add_space(4.0);
+        ui.checkbox(&mut d.gold, "Show the site's icon in Solus Gold").on_hover_text("Untick to show the icon in the site's own colours");
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             let label = if d.editing.is_some() { "Save" } else { "Add" };
             if ui.add_enabled_ui(ok, |ui| shaped_button(ui, label, true, 28.0)).inner.clicked() {
@@ -563,7 +572,7 @@ fn link_dialog(ctx: &egui::Context, sh: &mut Shared, st: &mut HubState) {
     }
     match done {
         Some(true) => {
-            let link = Link { title: d.title.trim().to_string(), url: normalise_url(&d.url) };
+            let link = Link { title: d.title.trim().to_string(), url: normalise_url(&d.url), gold: d.gold };
             match d.editing {
                 Some(i) if i < st.links.len() => st.links[i] = link,
                 _ => st.links.push(link),

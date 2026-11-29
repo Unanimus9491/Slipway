@@ -27,6 +27,8 @@ struct Job {
     path: PathBuf,
     /// `url` is a website's origin: find its icon (favicon.ico, or the page's `<link rel="icon">`).
     favicon: bool,
+    /// Website icons: draw as a Solus Gold silhouette (else the site's own colours).
+    gold: bool,
 }
 
 /// A site that had no usable icon isn't asked again for a week.
@@ -63,13 +65,13 @@ fn download(url: &str, limit: u64) -> Option<Vec<u8>> {
 }
 
 fn fetch(job: &Job) -> Option<ColorImage> {
+    if job.favicon {
+        return fetch_favicon(job).map(|img| if job.gold { gold_silhouette(img) } else { img });
+    }
     if let Ok(bytes) = std::fs::read(&job.path)
         && let Some(img) = decode(&bytes) {
             return Some(img);
         }
-    if job.favicon {
-        return fetch_favicon(job);
-    }
     let bytes = download(&job.url, 4 * 1024 * 1024)?;
     let img = decode(&bytes)?;
     let _ = std::fs::write(&job.path, &bytes);
@@ -80,6 +82,11 @@ fn fetch(job: &Job) -> Option<ColorImage> {
 /// draw (e.g. SVG) count as none; a site that answered but had none is skipped for a week (one we
 /// couldn't reach at all, e.g. offline, is tried again next launch).
 fn fetch_favicon(job: &Job) -> Option<ColorImage> {
+    if let Ok(bytes) = std::fs::read(&job.path)
+        && let Some(img) = decode(&bytes)
+    {
+        return Some(img);
+    }
     let none = job.path.with_extension("none");
     if std::fs::metadata(&none).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e < NO_ICON_RETRY)) {
         return None;
@@ -114,6 +121,40 @@ fn fetch_favicon(job: &Job) -> Option<ColorImage> {
             None
         }
     }
+}
+
+/// Solus Gold, the colour every site icon on the hub is drawn in.
+const SOLUS_GOLD: [u8; 3] = [0xFF, 0xAE, 0x00];
+
+/// Every site icon becomes a Solus Gold silhouette, so they match each other and the theme, and
+/// dark (or light) icons still show on the dark cards.
+/// - Icons with see-through parts (most favicons): their shape, in gold.
+/// - Solid square icons: whatever stands out from the background colour (taken from the edge
+///   pixels) becomes gold, the background see-through.
+pub fn gold_silhouette(mut img: ColorImage) -> ColorImage {
+    let lum = |c: egui::Color32| {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
+    };
+    let gold = |a: f32| egui::Color32::from_rgba_unmultiplied(SOLUS_GOLD[0], SOLUS_GOLD[1], SOLUS_GOLD[2], (a.clamp(0.0, 1.0) * 255.0).round() as u8);
+    let n = img.pixels.len().max(1);
+    let clear = img.pixels.iter().filter(|c| c.a() < 128).count();
+    if clear * 100 / n >= 15 {
+        for c in img.pixels.iter_mut() {
+            *c = gold(c.a() as f32 / 255.0);
+        }
+        return img;
+    }
+    // solid icon: the background is the edge's average brightness
+    let [w, h] = img.size;
+    let edge: Vec<f32> = (0..w).flat_map(|x| [(x, 0), (x, h.saturating_sub(1))]).chain((0..h).flat_map(|y| [(0, y), (w.saturating_sub(1), y)])).map(|(x, y)| lum(img.pixels[y * w + x])).collect();
+    let bg = edge.iter().sum::<f32>() / edge.len().max(1) as f32;
+    let ink: Vec<f32> = img.pixels.iter().map(|c| (lum(*c) - bg).abs() * c.a() as f32 / 255.0).collect();
+    let max = ink.iter().cloned().fold(0.0f32, f32::max);
+    for (c, k) in img.pixels.iter_mut().zip(ink) {
+        *c = gold(if max > 0.05 { k / max } else { 1.0 });
+    }
+    img
 }
 
 /// The scheme and host of a web address ("https://janice.e-351.com"), if it has one.
@@ -245,25 +286,29 @@ impl Icons {
         self.get_keyed(format!("b{type_id}"), format!("https://images.evetech.net/types/{type_id}/bp?size=64"))
     }
 
-    /// A website's icon (cached as `site_<host>`), for the hub's links. None while loading or if
-    /// the site has none we can draw.
-    pub fn site(&mut self, url: &str) -> Option<&TextureHandle> {
+    /// A website's icon (cached on disk as `site_<host>`), for the hub's links: as a Solus Gold
+    /// silhouette (`gold`) or in the site's own colours. None while loading or if the site has none
+    /// we can draw.
+    pub fn site(&mut self, url: &str, gold: bool) -> Option<&TextureHandle> {
         let origin = origin(url)?;
         let host = origin.split_once("://").map_or(origin.as_str(), |(_, h)| h).replace([':', '/', '\\'], "_");
-        self.queue(format!("site_{host}"), origin, true)
+        let file = format!("site_{host}");
+        let key = format!("{file}{}", if gold { "" } else { "_colour" });
+        self.queue(key, file, origin, true, gold)
     }
 
     fn get_keyed(&mut self, key: String, url: String) -> Option<&TextureHandle> {
-        self.queue(key, url, false)
+        let file = key.clone();
+        self.queue(key, file, url, false, false)
     }
 
-    fn queue(&mut self, key: String, url: String, favicon: bool) -> Option<&TextureHandle> {
+    fn queue(&mut self, key: String, file: String, url: String, favicon: bool, gold: bool) -> Option<&TextureHandle> {
         if !self.slots.contains_key(&key) {
-            let path = self.dir.join(format!("{key}.png"));
+            let path = self.dir.join(format!("{file}.png"));
             self.slots.insert(key.clone(), Slot::Loading);
             let (lock, cvar) = &*self.jobs;
             if let Ok(mut stack) = lock.lock() {
-                stack.push(Job { key: key.clone(), url, path, favicon });
+                stack.push(Job { key: key.clone(), url, path, favicon, gold });
                 cvar.notify_one();
             }
         }
@@ -314,5 +359,24 @@ mod tests {
         ico.extend_from_slice(&bmp);
         let img = decode(&ico).expect("ico decodes");
         assert_eq!(img.size, [1, 1]);
+    }
+
+    #[test]
+    fn icons_turn_gold() {
+        let px = |r, g, b, a| egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+        let img = |w, h, pixels: Vec<egui::Color32>| ColorImage { size: [w, h], pixels, source_size: egui::vec2(w as f32, h as f32) };
+        // a shape on a see-through background: same shape, all gold
+        let out = gold_silhouette(img(2, 1, vec![px(0, 0, 0, 255), px(0, 0, 0, 0)]));
+        assert_eq!(out.pixels[0].to_srgba_unmultiplied(), [0xFF, 0xAE, 0x00, 255]);
+        assert_eq!(out.pixels[1].a(), 0);
+        let out = gold_silhouette(img(2, 1, vec![px(60, 160, 255, 255), px(0, 0, 0, 0)]));
+        assert_eq!(out.pixels[0].to_srgba_unmultiplied(), [0xFF, 0xAE, 0x00, 255]);
+        // a solid square: a white mark on black becomes a gold mark, the black see-through
+        let k = px(0, 0, 0, 255);
+        let mut p = vec![k; 9];
+        p[4] = px(255, 255, 255, 255);
+        let out = gold_silhouette(img(3, 3, p));
+        assert_eq!(out.pixels[4].a(), 255);
+        assert_eq!(out.pixels[0].a(), 0);
     }
 }

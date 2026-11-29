@@ -2,6 +2,7 @@
 //! to build it too, down to raw materials, set how many to make, and see everything to buy.
 
 mod canvas;
+mod mine;
 pub mod plan;
 
 use crate::canvas::JobInfo;
@@ -92,6 +93,22 @@ pub struct IndustryTool {
     histories: HashMap<u64, History>,
     /// The "Used in…" dropdown after the final product: where its box is, and the search text.
     used_in: Option<(Rect, String)>,
+    /// The front page shows "My blueprints" (else saved plans).
+    mine_tab: bool,
+    mine_filter: mine::Filter,
+    /// Owned blueprints, grouped (rebuilt when the shared data changes).
+    mine_all: Option<(MineKey, Vec<mine::Group>)>,
+    /// `mine_all` after the filter (rebuilt when either changes).
+    mine_view: Option<(MineKey, mine::Filter, Vec<mine::Group>)>,
+    /// "Start a plan" from My blueprints: the exact blueprint to build the new plan with.
+    start_with: Option<BpChoice>,
+}
+
+/// Identifies the shared data My blueprints was built from.
+type MineKey = (u64, usize, usize, usize);
+
+fn mine_key(sh: &Shared) -> MineKey {
+    (sh.rev, std::sync::Arc::as_ptr(&sh.collection) as usize, std::sync::Arc::as_ptr(&sh.copies) as usize, std::sync::Arc::as_ptr(&sh.details) as usize)
 }
 
 /// The automatic plan name, "Product × qty".
@@ -172,6 +189,11 @@ impl IndustryTool {
             published_rev: 0,
             histories: HashMap::new(),
             used_in: None,
+            mine_tab: false,
+            mine_filter: mine::Filter::default(),
+            mine_all: None,
+            mine_view: None,
+            start_with: None,
         };
         if sh.test {
             if let Ok(v) = std::env::var("BPO_TEST_VIEW") {
@@ -189,6 +211,12 @@ impl IndustryTool {
                 tool.open_plan(p, true);
                 // BPO_TEST_STAGE=<path> opens that stage's pop-up
                 tool.selected = std::env::var("BPO_TEST_STAGE").ok();
+            }
+            // BPO_TEST_MINE shows the My blueprints tab (BPO_TEST_SEARCH filters it, BPO_TEST_BUSY ticks Busy only)
+            if std::env::var_os("BPO_TEST_MINE").is_some() {
+                tool.mine_tab = true;
+                tool.mine_filter.search = std::env::var("BPO_TEST_SEARCH").unwrap_or_default();
+                tool.mine_filter.busy_only = std::env::var_os("BPO_TEST_BUSY").is_some();
             }
             if std::env::var_os("BPO_TEST_NEWPLAN").is_some() {
                 tool.dialog = Dialog::NewPlan { search: std::env::var("BPO_TEST_SEARCH").unwrap_or_default(), focus: false };
@@ -223,7 +251,11 @@ impl IndustryTool {
         let qty = r.product_qty.max(1) as u64;
         let id = self.plans.iter().map(|p| p.id).max().unwrap_or(0).max(now_unix() as u64) + 1;
         let name = format!("{} × {}", sh.recipes.name(r.product_id), thousands(qty));
-        let plan = Plan::new(id, r.product_id, name, qty, now_unix());
+        let mut plan = Plan::new(id, r.product_id, name, qty, now_unix());
+        // started from My blueprints: build with that exact original / copy
+        if let Some(c) = self.start_with.take() {
+            plan.bp.insert(r.product_id, c);
+        }
         self.open_plan(plan, false);
         if let Some(o) = &mut self.open {
             o.auto_name = true;
@@ -361,6 +393,231 @@ impl IndustryTool {
         }
     }
 
+    // ------------------------------------------------------------------ my blueprints
+    /// Owned blueprints, grouped; rebuilt only when the shared data changes.
+    fn mine_groups(&mut self, sh: &Shared) -> &[mine::Group] {
+        let key = mine_key(sh);
+        if self.mine_all.as_ref().is_none_or(|(k, _)| *k != key) {
+            let all = mine::groups(&sh.recipes, &ownership(sh), &sh.entries);
+            self.mine_all = Some((key, all));
+        }
+        &self.mine_all.as_ref().expect("built").1
+    }
+
+    /// The "My blueprints" tab: filters, then one card per blueprint with a row per original /
+    /// copy group. Only the cards on screen are drawn (lists can run to thousands of copies).
+    fn my_blueprints(&mut self, ui: &mut Ui, sh: &mut Shared) {
+        let key = mine_key(sh);
+        let total: usize = self.mine_groups(sh).iter().map(|g| g.rows.len()).sum();
+        let chars = mine::characters(self.mine_groups(sh));
+        // filters
+        let f = &mut self.mine_filter;
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut f.search).hint_text("Search name or group: ships, mining, frigate…").desired_width(300.0));
+            ui.add_space(6.0);
+            for (label, kind) in [("All", None), ("Originals", Some(BpKind::Bpo)), ("Copies", Some(BpKind::Bpc))] {
+                if shaped_button(ui, label, f.kind == kind, 26.0).clicked() {
+                    f.kind = kind;
+                }
+            }
+            ui.add_space(6.0);
+            egui::ComboBox::from_id_salt("mine_char").width(150.0).selected_text(f.character.clone().unwrap_or_else(|| "All characters".into())).show_ui(
+                ui,
+                |ui| {
+                    ui.selectable_value(&mut f.character, None, "All characters");
+                    for c in &chars {
+                        ui.selectable_value(&mut f.character, Some(c.clone()), c);
+                    }
+                },
+            );
+            ui.checkbox(&mut f.busy_only, "Busy only");
+            let sort_label = match f.sort {
+                mine::Sort::Name => "Sort: Name",
+                mine::Sort::Research => "Sort: Best ME/TE",
+                mine::Sort::Runs => "Sort: Runs left",
+            };
+            egui::ComboBox::from_id_salt("mine_sort").width(140.0).selected_text(sort_label).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.sort, mine::Sort::Name, "Name");
+                ui.selectable_value(&mut f.sort, mine::Sort::Research, "Best ME/TE");
+                ui.selectable_value(&mut f.sort, mine::Sort::Runs, "Runs left");
+            });
+        });
+        // filtered view, rebuilt when the data or the filter changes
+        let now = esi::now_unix();
+        if self.mine_view.as_ref().is_none_or(|(k, fl, _)| *k != key || fl != &self.mine_filter) {
+            let jobs = &sh.jobs;
+            let view = mine::filtered(&self.mine_all.as_ref().expect("built").1, &self.mine_filter, |bp, r| {
+                running_job(jobs, bp, &r.character, r.kind == BpKind::Bpo, now).is_some()
+            });
+            self.mine_view = Some((key, self.mine_filter.clone(), view));
+        }
+        let view = &self.mine_view.as_ref().expect("built").2;
+        let shown: usize = view.iter().map(|g| g.rows.len()).sum();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("{} of {} blueprints (originals and copy groups)", thousands(shown as u64), thousands(total as u64)))
+                .color(MUTED)
+                .font(font(12.0)),
+        );
+        ui.add_space(6.0);
+        if total == 0 {
+            ui.add_space(20.0);
+            ui.label(RichText::new("No blueprints yet. Log in with EVE on the hub to sync yours, or tick originals in Blueprint Collection.").color(MUTED));
+            return;
+        }
+        if view.is_empty() {
+            ui.add_space(20.0);
+            ui.label(RichText::new("No blueprints match. Clear the search or filters.").color(MUTED));
+            return;
+        }
+        const HEAD: f32 = 58.0;
+        const ROW: f32 = 34.0;
+        const GAP: f32 = 8.0;
+        let heights: Vec<f32> = view.iter().map(|g| HEAD + ROW * g.rows.len() as f32).collect();
+        let total_h: f32 = heights.iter().sum::<f32>() + GAP * heights.len() as f32;
+        let mut start: Option<(u32, BpChoice)> = None;
+        let mut open: Option<u64> = None;
+        let mut animating = false;
+        let plans = sh.plans.clone();
+        egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, vp| {
+            let w = ui.available_width() - 8.0;
+            let (area, _) = ui.allocate_exact_size(vec2(w, total_h), Sense::hover());
+            let mut y = 0.0;
+            for (g, h) in view.iter().zip(&heights) {
+                let card = Rect::from_min_size(area.min + vec2(0.0, y), vec2(w, *h));
+                y += h + GAP;
+                if card.bottom() < area.top() + vp.top() || card.top() > area.top() + vp.bottom() {
+                    continue;
+                }
+                let p = ui.painter();
+                shape(p, card, 10.0, CUT, CHARCOAL, Stroke::new(1.0, BORDER));
+                // header: icon, name, what it makes, counts, plans
+                let ir = Rect::from_min_size(card.min + vec2(14.0, 11.0), Vec2::splat(36.0));
+                plan_icon(p, ir, g.product, sh, &mut self.icons);
+                let p = ui.painter();
+                let pr = Rect::from_min_size(pos2(card.right() - 14.0 - 110.0, card.top() + 16.0), vec2(110.0, 24.0));
+                let list = plans.by_blueprint.get(&g.blueprint).filter(|l| !l.is_empty());
+                let o = g.rows.iter().filter(|r| r.kind == BpKind::Bpo).count();
+                let c = g.rows.len() - o;
+                let sum = [(o > 0).then(|| format!("{o} BPO")), (c > 0).then(|| format!("{c} BPC"))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                let sg = p.layout_no_wrap(sum, font(12.0), MUTED);
+                let sx = pr.left() - 12.0 - sg.size().x;
+                p.galley(pos2(sx, pr.center().y - sg.size().y / 2.0), sg, MUTED);
+                let tx = ir.right() + 12.0;
+                let tw = sx - 12.0 - tx;
+                p.text(pos2(tx, card.top() + 21.0), Align2::LEFT_CENTER, elide(p, &g.name, font_bold(14.0), tw), font_bold(14.0), TEXT);
+                p.text(
+                    pos2(tx, card.top() + 39.0),
+                    Align2::LEFT_CENTER,
+                    elide(
+                        p,
+                        &if g.item_group.is_empty() { format!("Makes {}", g.product_name) } else { format!("Makes {} · {}", g.product_name, g.item_group) },
+                        font(12.0),
+                        tw,
+                    ),
+                    font(12.0),
+                    MUTED,
+                );
+                let presp = ui.interact(pr, ui.scope_id().with(("mine_plans", g.blueprint)), if list.is_some() { Sense::click() } else { Sense::hover() });
+                let p = ui.painter();
+                let n = list.map_or(0, |l| l.len());
+                let (label, col) =
+                    if n == 0 { ("In no plans".to_string(), MUTED) } else { (format!("In {n} plan{}", if n == 1 { "" } else { "s" }), GOLD_PALE) };
+                p.rect_stroke(pr, 3.0, Stroke::new(1.0, if presp.hovered() && n > 0 { GOLD_PALE } else { SLOT_BORDER }), egui::StrokeKind::Inside);
+                if n > 0 {
+                    p.text(pr.center() - vec2(6.0, 0.0), Align2::CENTER_CENTER, label, font(12.0), col);
+                    let c = pos2(pr.right() - 12.0, pr.center().y);
+                    p.add(egui::Shape::convex_polygon(vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)], col, Stroke::NONE));
+                } else {
+                    p.text(pr.center(), Align2::CENTER_CENTER, label, font(12.0), col);
+                }
+                if let Some(list) = list {
+                    let presp = presp.on_hover_cursor(CursorIcon::PointingHand);
+                    egui::Popup::from_toggle_button_response(&presp).show(|ui| {
+                        ui.set_min_width(260.0);
+                        for r in list {
+                            let tag = if r.final_product { "Final" } else { "Stage" };
+                            if ui.selectable_label(false, format!("{tag} · {}", r.name)).clicked() {
+                                open = Some(r.id);
+                            }
+                        }
+                    });
+                }
+                // rows
+                for (k, r) in g.rows.iter().enumerate() {
+                    let rr = Rect::from_min_size(pos2(card.left() + 1.0, card.top() + HEAD + ROW * k as f32), vec2(card.width() - 2.0, ROW));
+                    if rr.bottom() < area.top() + vp.top() || rr.top() > area.top() + vp.bottom() {
+                        continue;
+                    }
+                    let job = running_job(&sh.jobs, g.blueprint, &r.character, r.kind == BpKind::Bpo, now);
+                    let p = ui.painter();
+                    p.hline(rr.x_range(), rr.top(), Stroke::new(1.0, Color32::from_rgb(0x2a, 0x27, 0x25)));
+                    if let Some(j) = job {
+                        let clip = p.with_clip_rect(rr.intersect(p.clip_rect()));
+                        let t = if animations() && !sh.test { ui.input(|i| i.time) as f32 } else { 0.0 };
+                        // Just left of the Start a plan button (13 px margin, 96 px wide); Unan picked radius 44, centre 6 px inside the button's edge.
+                        let centre = pos2(rr.right() - 13.0 - 96.0 + 6.0, rr.center().y);
+                        slipway_core::motifs::paint_motif_at(&clip, rr, centre, 44.0, (0.0, 0.0), job_motif(j.activity), t);
+                        animating |= animations() && !sh.test;
+                    }
+                    let cy = rr.center().y;
+                    let (tag, tc, tb) = match r.kind {
+                        BpKind::Bpo => ("BPO", GOLD, Color32::from_rgb(0xa3, 0x70, 0x00)),
+                        BpKind::Bpc => ("BPC", GOLD_PALE, Color32::from_rgb(0x8a, 0x7a, 0x55)),
+                    };
+                    let tr = Rect::from_min_size(pos2(rr.left() + 13.0, cy - 8.0), vec2(38.0, 16.0));
+                    p.rect_stroke(tr, 0.0, Stroke::new(1.0, tb), egui::StrokeKind::Inside);
+                    p.text(tr.center(), Align2::CENTER_CENTER, tag, font_bold(10.5), tc);
+                    p.text(
+                        pos2(tr.right() + 14.0, cy),
+                        Align2::LEFT_CENTER,
+                        format!("{} / {}", r.me, r.te),
+                        font_bold(12.0),
+                        Color32::from_rgb(0x7f, 0xb2, 0xe5),
+                    );
+                    let who_x = tr.right() + 70.0;
+                    p.text(pos2(who_x, cy), Align2::LEFT_CENTER, elide(p, &r.character, font(12.5), 120.0), font(12.5), TEXT);
+                    let runs_x = who_x + 132.0;
+                    let runs = match r.runs {
+                        Some(n) => format!("{} runs left", thousands(n)),
+                        None => "—".into(),
+                    };
+                    p.text(pos2(runs_x, cy), Align2::LEFT_CENTER, elide(p, &runs, font(12.0), 170.0), font(12.0), MUTED);
+                    let br = Rect::from_min_size(pos2(rr.right() - 13.0 - 96.0, cy - 12.0), vec2(96.0, 24.0));
+                    if let Some(j) = job {
+                        let line = format!("{} · {} left", j.activity.label(), esi::format_remaining(j.end - now));
+                        let jx = runs_x + 182.0;
+                        p.text(pos2(jx, cy), Align2::LEFT_CENTER, elide(p, &line, font(12.0), (br.left() - 12.0 - jx).max(0.0)), font(12.0), GOLD_PALE);
+                    }
+                    let bresp = ui.interact(br, ui.scope_id().with(("mine_start", g.blueprint, k)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    let p = ui.painter();
+                    shape(
+                        p,
+                        br,
+                        4.0,
+                        5.0,
+                        Color32::from_rgb(0x2b, 0x28, 0x26),
+                        Stroke::new(1.0, if bresp.hovered() { GOLD_PALE } else { Color32::from_rgb(0x4a, 0x44, 0x3e) }),
+                    );
+                    p.text(br.center(), Align2::CENTER_CENTER, "Start a plan", font_bold(12.0), if bresp.hovered() { GOLD_PALE } else { TEXT });
+                    if bresp.on_hover_text("New plan built with this exact blueprint").clicked() {
+                        start = Some((g.blueprint, r.choice()));
+                    }
+                }
+            }
+        });
+        if animating {
+            ui.ctx().request_repaint();
+        }
+        if let Some((bp, choice)) = start {
+            self.start_with = Some(choice);
+            self.go(Go::Start(bp), sh);
+        }
+        if let Some(id) = open {
+            self.go(Go::Open(id), sh);
+        }
+    }
+
     // ------------------------------------------------------------------ plan selection
     fn selection(&mut self, ui: &mut Ui, sh: &mut Shared) {
         ui.add_space(6.0);
@@ -383,8 +640,21 @@ impl IndustryTool {
             needs_game_data(ui, sh);
             ui.add_space(12.0);
         }
-        ui.label(RichText::new("SAVED PLANS").font(font_bold(11.0)).color(MUTED));
-        ui.add_space(6.0);
+        // Saved plans | My blueprints
+        let mine_count = self.mine_groups(sh).iter().map(|g| g.rows.len()).sum::<usize>();
+        ui.horizontal(|ui| {
+            if shaped_button(ui, &format!("Saved plans  {}", self.plans.len()), !self.mine_tab, 30.0).clicked() {
+                self.mine_tab = false;
+            }
+            if shaped_button(ui, &format!("My blueprints  {}", thousands(mine_count as u64)), self.mine_tab, 30.0).clicked() {
+                self.mine_tab = true;
+            }
+        });
+        ui.add_space(10.0);
+        if self.mine_tab {
+            self.my_blueprints(ui, sh);
+            return;
+        }
         if self.plans.is_empty() {
             ui.add_space(20.0);
             ui.label(RichText::new("No plans yet. Use + New plan to pick a blueprint and build out its chain.").color(MUTED));
@@ -1036,8 +1306,16 @@ impl IndustryTool {
                         self.arrive(to, sh);
                         return;
                     }
-                    Some(_) => close = true,
-                    None => close |= r.should_close(),
+                    Some(_) => {
+                        self.start_with = None;
+                        close = true;
+                    }
+                    None => {
+                        if r.should_close() {
+                            self.start_with = None;
+                            close = true;
+                        }
+                    }
                 }
             }
         }
@@ -1083,14 +1361,25 @@ fn jobs_by_blueprint(jobs: &[esi::Job], now: i64) -> HashMap<u32, JobInfo> {
         .collect()
 }
 
-/// A character's running job on a blueprint type, for the picker rows: "TE research · 2d 4h left".
-/// Copies can't be researched or copied, so for a BPC (`original` false) only manufacturing counts.
-fn job_for(jobs: &[esi::Job], bp: u32, character: &str, original: bool, now: i64) -> Option<String> {
+/// A character's running job on a blueprint type (the one ending soonest). Copies can't be
+/// researched or copied, so for a BPC (`original` false) only manufacturing counts.
+fn running_job<'a>(jobs: &'a [esi::Job], bp: u32, character: &str, original: bool, now: i64) -> Option<&'a esi::Job> {
     let fits = |a: esi::Activity| original || matches!(a, esi::Activity::Manufacturing | esi::Activity::Reaction);
-    jobs.iter()
-        .filter(|j| j.type_id == bp && j.character == character && j.is_running(now) && fits(j.activity))
-        .min_by_key(|j| j.end)
-        .map(|j| format!("{} · {} left", j.activity.label(), esi::format_remaining(j.end - now)))
+    jobs.iter().filter(|j| j.type_id == bp && j.character == character && j.is_running(now) && fits(j.activity)).min_by_key(|j| j.end)
+}
+
+/// That job as a line for the picker rows: "TE research · 2d 4h left".
+fn job_for(jobs: &[esi::Job], bp: u32, character: &str, original: bool, now: i64) -> Option<String> {
+    running_job(jobs, bp, character, original, now).map(|j| format!("{} · {} left", j.activity.label(), esi::format_remaining(j.end - now)))
+}
+
+fn job_motif(a: esi::Activity) -> Motif {
+    match a {
+        esi::Activity::Manufacturing | esi::Activity::Reaction => Motif::Cog,
+        esi::Activity::Copying => Motif::Rings,
+        esi::Activity::MeResearch => Motif::Chevrons { clockwise: true },
+        esi::Activity::TeResearch => Motif::Chevrons { clockwise: false },
+    }
 }
 
 /// One option in the stage pop-up's blueprint picker (`opt` None = Sim).

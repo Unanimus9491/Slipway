@@ -258,25 +258,6 @@ pub fn duration(secs: f64) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn number_and_time_formats() {
-        assert_eq!(thousands(0), "0");
-        assert_eq!(thousands(4210), "4,210");
-        assert_eq!(thousands(1_234_567), "1,234,567");
-        assert_eq!(compact(3475), "3,475");
-        assert_eq!(compact(13_900), "13.9K");
-        assert_eq!(compact(4_630_000), "4.63M");
-        assert_eq!(duration(2.0 * 86_400.0 + 4.0 * 3_600.0 + 59.0), "2d 4h");
-        assert_eq!(duration(3.0 * 3_600.0 + 20.0 * 60.0), "3h 20m");
-        assert_eq!(duration(45.0 * 60.0), "45m");
-        assert_eq!(duration(30.0), "30s");
-    }
-}
-
 // ----------------------------------------------------------------------------- marquee text
 /// How far (0..=1) a hovered name has slid, `t` seconds after the hover began: a short pause, slide
 /// to the end, hold, slide back, hold, repeat.
@@ -342,4 +323,23 @@ pub fn marquee(ui: &Ui, p: &egui::Painter, area: Rect, text: &str, font: egui::F
         }
     }
     over > 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_and_time_formats() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(4210), "4,210");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(compact(3475), "3,475");
+        assert_eq!(compact(13_900), "13.9K");
+        assert_eq!(compact(4_630_000), "4.63M");
+        assert_eq!(duration(2.0 * 86_400.0 + 4.0 * 3_600.0 + 59.0), "2d 4h");
+        assert_eq!(duration(3.0 * 3_600.0 + 20.0 * 60.0), "3h 20m");
+        assert_eq!(duration(45.0 * 60.0), "45m");
+        assert_eq!(duration(30.0), "30s");
+    }
 }

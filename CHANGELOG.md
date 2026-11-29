@@ -3,6 +3,12 @@
 What's new in each version of Slipway. The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.6.5
+- Industry Planner: new My blueprints tab lists every blueprint you own, originals and copies, with ME/TE, runs left and any job running on it. Filter by originals or copies, character or busy blueprints, and sort by name, research or runs.
+- Search My blueprints by name or by group: try "ships", "mining", "frigate", or several words like "mining frigate".
+- Start a plan straight from any blueprint in My blueprints, with that exact original or copy already chosen. "In N plans" jumps to the plans that use it.
+- Hub link icons now show in Solus Gold, so every site's icon is easy to see. Untick the option in a link's Edit dialog to show the site's real colours.
+
 ## 0.6.4
 - Copy list: one click copies the Industry Planner's shopping list, ready to paste into EVE's multibuy, Janice and similar tools.
 - New Links section on the hub: buttons for websites you use, opening in your browser. Janice is there to start with; add your own with a title and link, right-click to edit or remove, and drag to reorder. Each button shows the site's icon when it has one.
