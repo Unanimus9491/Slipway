@@ -594,6 +594,12 @@ pub struct Shopping {
     pub time: f64,
 }
 
+/// The shopping list as text to paste into EVE's multibuy, Janice and similar tools: one
+/// "Item name<TAB>quantity" line per item (the same shape EVE uses when you copy from an inventory).
+pub fn shopping_text(s: &Shopping, recipes: &Recipes) -> String {
+    s.items.iter().map(|&(id, qty, _)| format!("{}\t{qty}", recipes.name(id))).collect::<Vec<_>>().join("\n")
+}
+
 pub fn shopping(g: &Graph) -> Shopping {
     let mut totals: HashMap<u32, (u64, bool)> = HashMap::new();
     let mut s = Shopping::default();
@@ -948,5 +954,11 @@ mod tests {
         assert_eq!((plan.product_id, plan.qty), (GEAR, 30));
         assert_eq!(plan.expanded, BTreeSet::from([format!("{GEAR}>{ALLOY}")]));
         assert_eq!(plan.built_paths_of(ALLOY), vec![format!("{GEAR}>{ALLOY}")]);
+    }
+
+    #[test]
+    fn shopping_list_as_text() {
+        let s = Shopping { items: vec![(TRIT, 697_560, false), (GEAR, 1_350, true)], jobs: 2, time: 0.0 };
+        assert_eq!(shopping_text(&s, &recipes()), "Tritanium\t697560\nGear\t1350");
     }
 }

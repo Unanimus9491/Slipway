@@ -2685,11 +2685,12 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slipway"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "eframe",
  "image",
  "rfd",
+ "serde",
  "serde_json",
  "slipway-collection",
  "slipway-core",
@@ -2699,7 +2700,7 @@ dependencies = [
 
 [[package]]
 name = "slipway-collection"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "eframe",
  "rfd",
@@ -2710,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "slipway-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64",
  "eframe",
@@ -2727,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "slipway-industry"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "eframe",
  "serde",

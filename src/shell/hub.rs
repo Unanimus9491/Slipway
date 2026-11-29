@@ -1,12 +1,14 @@
 //! The hub: a tile per tool (live stats on built tools, "Coming soon" on planned ones) and the
 //! EVE characters every tool shares.
 
+use serde::{Deserialize, Serialize};
 use slipway_core::gamedata as data;
+use slipway_core::icons::{Icons, origin};
 use slipway_core::shared::Shared;
 use slipway_core::theme::*;
 use slipway_core::widgets::*;
-use slipway_core::tool::{Icon, Summary, Tone, Tool};
-use eframe::egui::{self, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use slipway_core::tool::{Icon, Summary, Tone, Tool, dev_only, usable};
+use eframe::egui::{self, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, Vec2, pos2, vec2};
 
 /// Tools that aren't built yet, shown on the hub as "Coming soon".
 pub struct Planned {
@@ -38,7 +40,8 @@ const TILE_MIN_W: f32 = 250.0;
 const ICON: f32 = 46.0;
 
 /// Draws the hub. Returns the index of a tool to open, if one was clicked.
-pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usize> {
+pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], state: &mut HubState) -> Option<usize> {
+    state.icons.poll(ui.ctx());
     let mut open = None;
     egui::CentralPanel::default_margins()
         .frame(egui::Frame::new().fill(GROUND).inner_margin(egui::Margin { left: 16, right: 16, top: 6, bottom: 0 }))
@@ -53,6 +56,9 @@ pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usi
                     ui.add_space(26.0);
                     section_label(ui, "EVE CHARACTERS");
                     characters(ui, sh);
+                    ui.add_space(26.0);
+                    section_label(ui, "LINKS");
+                    links(ui, sh, state);
                 });
             });
         });
@@ -108,6 +114,19 @@ fn tiles(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usize>
     let mut open = None;
     for (i, tool) in tools.iter().enumerate() {
         let rect = at(i);
+        let dev = dev_only(tool.as_ref(), sh);
+        if dev || !usable(tool.as_ref(), sh) {
+            // still being built: everyone sees "Under construction"; only the developer can click through
+            let blurb = ["Being built right now.", "It opens here once it's ready."];
+            planned_tile(ui.painter(), rect, tool.name(), tool.tagline(), &blurb, tool.icon(), "UNDER CONSTRUCTION");
+            if dev {
+                let resp = ui.interact(rect, ui.scope_id().with(("tile", tool.id())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() {
+                    open = Some(i);
+                }
+            }
+            continue;
+        }
         let resp = ui.interact(rect, ui.scope_id().with(("tile", tool.id())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let icon = tool.icon();
         let is_last = last.as_deref() == Some(tool.id());
@@ -117,7 +136,7 @@ fn tiles(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>]) -> Option<usize>
         }
     }
     for (j, p) in PLANNED.iter().enumerate() {
-        planned_tile(ui.painter(), at(tools.len() + j), p.name, p.tagline, &p.blurb, p.icon);
+        planned_tile(ui.painter(), at(tools.len() + j), p.name, p.tagline, &p.blurb, p.icon, "COMING SOON");
     }
     open
 }
@@ -181,7 +200,7 @@ fn live_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, icon: Ico
     shape_stroke(p, rect, 10.0, CUT, Stroke::new(width, color));
 }
 
-fn planned_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, blurb: &[&str; 2], icon: Icon) {
+fn planned_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, blurb: &[&str; 2], icon: Icon, label: &str) {
     const DIM: f32 = 0.45;
     shape_fill(p, rect, 10.0, CUT, CHARCOAL);
     let head_bottom = tile_head(p, rect, name, tagline, icon, DIM);
@@ -195,8 +214,8 @@ fn planned_tile(p: &egui::Painter, rect: Rect, name: &str, tagline: &str, blurb:
     }
     let fy = tile_footer_line(p, rect);
     p.text(pos2(rect.left() + 16.0, fy), Align2::LEFT_CENTER, "In development", font(12.0), MUTED);
-    // "COMING SOON" label with a thin outline
-    let g = p.layout_no_wrap("COMING SOON".to_string(), font_bold(10.5), GOLD_PALE);
+    // "COMING SOON" / "UNDER CONSTRUCTION" label with a thin outline
+    let g = p.layout_no_wrap(label.to_string(), font_bold(10.5), GOLD_PALE);
     let lr = Rect::from_min_size(pos2(rect.right() - 16.0 - g.size().x - 16.0, fy - 10.0), vec2(g.size().x + 16.0, 20.0));
     shape_stroke(p, lr, 4.0, 4.0, Stroke::new(1.0, pale_gold_a(110)));
     p.galley(lr.center() - g.size() / 2.0, g, GOLD_PALE);
@@ -320,4 +339,263 @@ fn add_chip(ui: &mut Ui, label: &str) -> egui::Response {
     shape_stroke(ui.painter(), rect, 8.0, CUT_SMALL, Stroke::new(1.2, color));
     ui.painter().galley(rect.center() - g.size() / 2.0, g, if resp.hovered() { TEXT } else { MUTED });
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+// ------------------------------------------------------------------ links
+/// A button on the hub that opens a website (e.g. Janice), saved in settings.json as `hub_links`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Link {
+    pub title: String,
+    pub url: String,
+}
+
+/// Every link button is the same size, like a character chip.
+const LINK_W: f32 = 140.0;
+const LINK_H: f32 = 44.0;
+
+pub struct HubState {
+    links: Vec<Link>,
+    /// Website icons (fetched once, cached in the icons folder; the arrow shows until then).
+    icons: Icons,
+    dialog: Option<LinkDialog>,
+    /// The link being dragged to a new place.
+    drag: Option<usize>,
+    test: bool,
+}
+
+struct LinkDialog {
+    /// Editing this link (None = adding).
+    editing: Option<usize>,
+    title: String,
+    url: String,
+    focus: bool,
+}
+
+/// What the user typed as a link, as a web address: "https://" added if there's no scheme.
+pub fn normalise_url(url: &str) -> String {
+    let u = url.trim();
+    if u.is_empty() || u.contains("://") { u.to_string() } else { format!("https://{u}") }
+}
+
+/// Looks like a web address: http(s), a host with a dot in it, no spaces.
+pub fn valid_url(url: &str) -> bool {
+    let u = normalise_url(url);
+    !u.contains(char::is_whitespace) && origin(&u).is_some_and(|o| o.split_once("://").is_some_and(|(_, h)| h.contains('.') && !h.starts_with('.') && !h.ends_with('.')))
+}
+
+impl HubState {
+    pub fn new(sh: &mut Shared) -> Self {
+        let saved = sh.settings.get::<Vec<Link>>("hub_links");
+        let first_run = saved.is_none();
+        // Janice is the example, added on first run only (so removing it sticks)
+        let links = saved.unwrap_or_else(|| vec![Link { title: "Janice".into(), url: "https://janice.e-351.com".into() }]);
+        let state = Self { links, icons: Icons::new(sh.dir.join("icons"), sh.ctx.clone()), dialog: None, drag: None, test: sh.test };
+        if first_run && !sh.test {
+            state.save(sh);
+        }
+        state
+    }
+
+    fn save(&self, sh: &mut Shared) {
+        sh.settings.set("hub_links", &self.links);
+        sh.settings.save();
+    }
+}
+
+fn links(ui: &mut Ui, sh: &mut Shared, st: &mut HubState) {
+    let mut open: Option<String> = None;
+    let mut edit: Option<usize> = None;
+    let mut remove: Option<usize> = None;
+    let mut dropped: Option<(usize, usize)> = None;
+    let mut rects: Vec<Rect> = Vec::new();
+    let mut stopped: Option<usize> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        for i in 0..st.links.len() {
+            let link = st.links[i].clone();
+            let icon = if st.test { None } else { st.icons.site(&link.url).cloned() };
+            let resp = link_card(ui, &link, icon.as_ref(), st.drag == Some(i), st.test);
+            rects.push(resp.rect);
+            if resp.drag_started() {
+                st.drag = Some(i);
+            }
+            if resp.drag_stopped() {
+                stopped = st.drag.take();
+            }
+            if resp.clicked() {
+                open = Some(link.url.clone());
+            }
+            let resp = resp.on_hover_text(&link.url);
+            resp.context_menu(|ui| {
+                if ui.button("Edit…").clicked() {
+                    edit = Some(i);
+                    ui.close();
+                }
+                if ui.button(egui::RichText::new("Remove").color(MISSING_WARN)).clicked() {
+                    remove = Some(i);
+                    ui.close();
+                }
+            });
+        }
+        // dropped: once every card's place is known
+        if let (Some(from), Some(p)) = (stopped, pointer) {
+            dropped = drop_target(&rects, p).map(|to| (from, to));
+        }
+        if add_chip_w(ui, "+ Add link", LINK_W).clicked() {
+            st.dialog = Some(LinkDialog { editing: None, title: String::new(), url: String::new(), focus: true });
+        }
+        if st.links.is_empty() {
+            ui.label(egui::RichText::new("Buttons for websites you use, like Janice").color(MUTED).font(font(12.0)));
+        }
+        // where a dragged link will land
+        if let (Some(from), Some(p)) = (st.drag, pointer)
+            && let Some(to) = drop_target(&rects, p)
+            && to != from
+            && to != from + 1
+        {
+            let x = if to < rects.len() { rects[to].left() - 5.0 } else { rects[rects.len() - 1].right() + 5.0 };
+            let r = if to < rects.len() { rects[to] } else { rects[rects.len() - 1] };
+            ui.painter().rect_filled(Rect::from_min_max(pos2(x - 1.5, r.top() + 4.0), pos2(x + 1.5, r.bottom() - 4.0)), 1.5, GOLD);
+        }
+    });
+    if st.drag.is_some() && !ui.input(|i| i.pointer.any_down()) {
+        st.drag = None;
+    }
+    if let Some(url) = open {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+    if let Some(i) = edit {
+        let l = &st.links[i];
+        st.dialog = Some(LinkDialog { editing: Some(i), title: l.title.clone(), url: l.url.clone(), focus: true });
+    }
+    if let Some(i) = remove {
+        st.links.remove(i);
+        st.save(sh);
+    }
+    if let Some((from, to)) = dropped
+        && to != from
+        && to != from + 1
+    {
+        let l = st.links.remove(from);
+        st.links.insert(if to > from { to - 1 } else { to }, l);
+        st.save(sh);
+    }
+    link_dialog(ui.ctx(), sh, st);
+}
+
+/// Where a link dropped at `p` goes: the index it's inserted before (len = at the end).
+fn drop_target(rects: &[Rect], p: Pos2) -> Option<usize> {
+    let (i, r) = rects.iter().enumerate().min_by(|a, b| a.1.distance_to_pos(p).total_cmp(&b.1.distance_to_pos(p)))?;
+    Some(if p.x < r.center().x { i } else { i + 1 })
+}
+
+fn link_card(ui: &mut Ui, link: &Link, icon: Option<&TextureHandle>, dragging: bool, test: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(LINK_W, LINK_H), Sense::click_and_drag());
+    let hovered = resp.hovered() && !dragging;
+    let p = ui.painter();
+    let bg = if hovered { SLOT_LIT } else { SLOT };
+    shape(p, rect, 8.0, CUT_SMALL, bg, Stroke::new(1.2, if hovered { GOLD_PALE } else { SLOT_BORDER }));
+    let ir = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 9.0), Vec2::splat(18.0));
+    match icon {
+        Some(t) => {
+            p.image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            p.text(ir.center(), Align2::CENTER_CENTER, "↗", font_bold(14.0), GOLD_PALE);
+        }
+    }
+    let area = Rect::from_min_max(pos2(ir.right() + 9.0, rect.top() + 2.0), pos2(rect.right() - 12.0, rect.bottom() - 2.0));
+    let over = marquee(ui, p, area, &link.title, font_bold(12.5), TEXT, bg, hovered, resp.id, test);
+    if dragging {
+        p.rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+    }
+    let resp = resp.on_hover_cursor(if dragging { CursorIcon::Grabbing } else { CursorIcon::PointingHand });
+    if over && !animations() { resp.on_hover_text(&link.title) } else { resp }
+}
+
+fn add_chip_w(ui: &mut Ui, label: &str, w: f32) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), font_bold(12.5), MUTED);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w.max(g.size().x + 28.0), LINK_H), Sense::click());
+    let color = if resp.hovered() { GOLD_PALE } else { BORDER };
+    shape_stroke(ui.painter(), rect, 8.0, CUT_SMALL, Stroke::new(1.2, color));
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, if resp.hovered() { TEXT } else { MUTED });
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Add / edit a link: Title and Link, with "https://" added if it's left off.
+fn link_dialog(ctx: &egui::Context, sh: &mut Shared, st: &mut HubState) {
+    let Some(d) = &mut st.dialog else { return };
+    let mut done: Option<bool> = None; // Some(true) = save
+    let ok = !d.title.trim().is_empty() && valid_url(&d.url);
+    let r = egui::Modal::new(egui::Id::unique("hub_link_dialog")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.label(egui::RichText::new(if d.editing.is_some() { "Edit link" } else { "Add link" }).font(font_bold(16.0)));
+        ui.label(egui::RichText::new("A button on the hub that opens a website in your browser.").color(MUTED).font(font(12.0)));
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Title").color(MUTED).font(font(12.0)));
+        let t = ui.add(egui::TextEdit::singleline(&mut d.title).hint_text("e.g. Janice").desired_width(f32::INFINITY));
+        if d.focus {
+            t.request_focus();
+            d.focus = false;
+        }
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Link").color(MUTED).font(font(12.0)));
+        let u = ui.add(egui::TextEdit::singleline(&mut d.url).hint_text("e.g. https://janice.e-351.com").desired_width(f32::INFINITY));
+        let bad = !d.url.trim().is_empty() && !valid_url(&d.url);
+        ui.label(egui::RichText::new(if bad { "That doesn't look like a web address." } else { " " }).color(MISSING_WARN).font(font(11.5)));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let label = if d.editing.is_some() { "Save" } else { "Add" };
+            if ui.add_enabled_ui(ok, |ui| shaped_button(ui, label, true, 28.0)).inner.clicked() {
+                done = Some(true);
+            }
+            if shaped_button(ui, "Cancel", false, 28.0).clicked() {
+                done = Some(false);
+            }
+        });
+        if ok && (t.lost_focus() || u.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            done = Some(true);
+        }
+    });
+    if r.should_close() && done.is_none() {
+        done = Some(false);
+    }
+    match done {
+        Some(true) => {
+            let link = Link { title: d.title.trim().to_string(), url: normalise_url(&d.url) };
+            match d.editing {
+                Some(i) if i < st.links.len() => st.links[i] = link,
+                _ => st.links.push(link),
+            }
+            st.dialog = None;
+            st.save(sh);
+        }
+        Some(false) => st.dialog = None,
+        None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_addresses() {
+        assert_eq!(normalise_url(" janice.e-351.com "), "https://janice.e-351.com");
+        assert_eq!(normalise_url("http://x.y/z"), "http://x.y/z");
+        assert!(valid_url("janice.e-351.com"));
+        assert!(valid_url("https://evemaps.dotlan.net/map"));
+        assert!(!valid_url("adam4eve"));
+        assert!(!valid_url("not a url.com"));
+        assert!(!valid_url("ftp://files.example.com"));
+    }
+
+    #[test]
+    fn dropping_links() {
+        let rects: Vec<Rect> = (0..3).map(|i| Rect::from_min_size(pos2(i as f32 * 150.0, 0.0), vec2(140.0, 44.0))).collect();
+        assert_eq!(drop_target(&rects, pos2(10.0, 20.0)), Some(0), "left half of the first: before it");
+        assert_eq!(drop_target(&rects, pos2(120.0, 20.0)), Some(1));
+        assert_eq!(drop_target(&rects, pos2(440.0, 20.0)), Some(3), "right of the last: at the end");
+    }
 }

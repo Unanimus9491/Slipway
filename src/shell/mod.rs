@@ -50,6 +50,8 @@ pub struct SlipwayApp {
     checked_updates: bool,
     started_sync: bool,
     test: Option<TestHook>,
+    /// The hub's links (and their site icons, add/edit dialog, drag state).
+    hub: hub::HubState,
 }
 
 impl SlipwayApp {
@@ -76,13 +78,16 @@ impl SlipwayApp {
         } else {
             Dialog::None
         };
-        // Open the tool used last time; the hub if there isn't one (e.g. first run of this version).
+        // Open the tool used last time, or the hub if that's where you were ("hub", or nothing yet).
         let last: Option<String> = sh.settings.get("last_tool");
         let mut screen = last
-            .and_then(|id| tools.iter().position(|t| t.id() == id))
+            .and_then(|id| tools.iter().position(|t| t.id() == id && slipway_core::tool::usable(t.as_ref(), &sh)))
             .map(Screen::Tool)
             .unwrap_or(Screen::Hub);
+        let mut sh = sh;
+        let hub = hub::HubState::new(&mut sh);
         let mut app = Self {
+            hub,
             sh,
             tools,
             screen,
@@ -125,14 +130,23 @@ impl SlipwayApp {
             || matches!(self.screen, Screen::Tool(i) if self.tools[i].modal_open())
     }
 
-    fn open_tool(&mut self, i: usize) {
+    /// Opens tool `i`, unless it's still being built and the developer isn't logged in. Returns
+    /// whether it opened.
+    fn open_tool(&mut self, i: usize) -> bool {
+        if !slipway_core::tool::usable(self.tools[i].as_ref(), &self.sh) {
+            return false;
+        }
         self.screen = Screen::Tool(i);
         self.sh.settings.set("last_tool", self.tools[i].id());
         self.sh.settings.save();
+        true
     }
 
     fn go_home(&mut self) {
         self.screen = Screen::Hub;
+        // closing on the hub reopens the hub next time
+        self.sh.settings.set("last_tool", "hub");
+        self.sh.settings.save();
     }
 
     fn save_all(&mut self) {
@@ -300,7 +314,7 @@ impl SlipwayApp {
                 Request::SaveAll => self.save_all(),
                 Request::OpenTool(id) => {
                     if let Some(i) = self.tools.iter().position(|t| t.id() == id) {
-                        self.open_tool(i);
+                        let _ = self.open_tool(i);
                     }
                 }
                 Request::BuildGameData => self.start_build(None),
@@ -310,8 +324,9 @@ impl SlipwayApp {
                         _ => None,
                     };
                     let target = r.target();
-                    if let Some(i) = self.tools.iter().position(|t| Some(t.id()) == target) {
-                        self.open_tool(i);
+                    if let Some(i) = self.tools.iter().position(|t| Some(t.id()) == target)
+                        && self.open_tool(i)
+                    {
                         self.tools[i].receive(r, from, &mut self.sh);
                     }
                 }
@@ -735,8 +750,8 @@ impl eframe::App for SlipwayApp {
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         match self.screen {
             Screen::Hub => {
-                if let Some(i) = hub::show(ui, &mut self.sh, &self.tools) {
-                    self.open_tool(i);
+                if let Some(i) = hub::show(ui, &mut self.sh, &self.tools, &mut self.hub) {
+                    let _ = self.open_tool(i);
                 }
             }
             Screen::Tool(i) => self.tools[i].ui(ui, &mut self.sh),

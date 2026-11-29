@@ -3,6 +3,12 @@
 What's new in each version of Slipway. The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.6.4
+- Copy list: one click copies the Industry Planner's shopping list, ready to paste into EVE's multibuy, Janice and similar tools.
+- New Links section on the hub: buttons for websites you use, opening in your browser. Janice is there to start with; add your own with a title and link, right-click to edit or remove, and drag to reorder. Each button shows the site's icon when it has one.
+- Closing Slipway on the hub now opens the hub next time.
+- Tools still being built can now show on the hub as "Under construction" until they're ready.
+
 ## 0.6.3
 - Choose which blueprint each stage is built with. The stage pop-up lists every original and copy you own, with who holds it and its ME/TE, and locks ME/TE to the one you pick. Pick Sim to try any ME/TE yourself, with a Max button for ME 10 / TE 20.
 - A copy without enough runs left for the stage is flagged in red, and its card's BPC badge gets a "!".

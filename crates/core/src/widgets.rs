@@ -276,3 +276,70 @@ mod tests {
         assert_eq!(duration(30.0), "30s");
     }
 }
+
+// ----------------------------------------------------------------------------- marquee text
+/// How far (0..=1) a hovered name has slid, `t` seconds after the hover began: a short pause, slide
+/// to the end, hold, slide back, hold, repeat.
+pub fn marquee_pos(t: f64, travel: f64) -> f32 {
+    const DELAY: f64 = 0.35;
+    const HOLD: f64 = 0.6;
+    let ease = |x: f64| x * x * (3.0 - 2.0 * x);
+    let cycle = 2.0 * (travel + HOLD);
+    let t = (t - DELAY).max(0.0) % cycle;
+    let f = if t < HOLD {
+        0.0
+    } else if t < HOLD + travel {
+        ease((t - HOLD) / travel)
+    } else if t < 2.0 * HOLD + travel {
+        1.0
+    } else {
+        1.0 - ease((t - 2.0 * HOLD - travel) / travel)
+    };
+    f as f32
+}
+
+/// A soft edge: `bg` fading in from transparent across `r`, towards the right (or left).
+pub fn fade(p: &egui::Painter, r: Rect, bg: Color32, to_right: bool) {
+    let (l, rt) = if to_right { (Color32::TRANSPARENT, bg) } else { (bg, Color32::TRANSPARENT) };
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), l);
+    m.colored_vertex(r.right_top(), rt);
+    m.colored_vertex(r.right_bottom(), rt);
+    m.colored_vertex(r.left_bottom(), l);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(m);
+}
+
+/// Text in `area` (vertically centred) that fades out at the right when it doesn't fit, and slides
+/// across and back while `hovered` (with Animations on, and not in screenshot runs). `bg` is the
+/// colour behind it, for the fades; `id` keeps the hover start time. Returns true if it doesn't fit
+/// (callers can show the whole text as a tooltip when animations are off).
+#[allow(clippy::too_many_arguments)]
+pub fn marquee(ui: &Ui, p: &egui::Painter, area: Rect, text: &str, font: egui::FontId, color: Color32, bg: Color32, hovered: bool, id: egui::Id, test: bool) -> bool {
+    let g = p.layout_no_wrap(text.to_string(), font, color);
+    let over = g.size().x - area.width();
+    let key = id.with("marquee");
+    let slide = over > 1.0 && hovered && animations() && !test;
+    let mut x = 0.0;
+    if slide {
+        let now = ui.input(|i| i.time);
+        let start = ui.ctx().memory_mut(|m| *m.data.get_temp_mut_or_insert_with(key, || now));
+        let shift = over + 16.0;
+        let travel = (shift as f64 / 40.0).max(1.6); // about 40 px a second
+        x = -shift * marquee_pos(now - start, travel);
+        ui.ctx().request_repaint();
+    } else {
+        ui.ctx().memory_mut(|m| m.data.remove::<f64>(key));
+    }
+    let clip = p.with_clip_rect(area.intersect(p.clip_rect()));
+    clip.galley(pos2(area.left() + x, area.center().y - g.size().y / 2.0), g, color);
+    if over > 1.0 {
+        let (t, b) = (area.top() + 1.0, area.bottom() - 1.0);
+        fade(&clip, Rect::from_min_max(pos2(area.right() - 22.0_f32.min(area.width() / 3.0), t), pos2(area.right(), b)), bg, true);
+        if slide {
+            fade(&clip, Rect::from_min_max(pos2(area.left(), t), pos2(area.left() + 14.0_f32.min(area.width() / 4.0), b)), bg, false);
+        }
+    }
+    over > 1.0
+}

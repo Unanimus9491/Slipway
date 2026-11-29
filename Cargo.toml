@@ -8,7 +8,7 @@ resolver = "3"
 
 [workspace.package]
 # The one place to bump the version: every crate (and the exe) uses it.
-version = "0.6.3"
+version = "0.6.4"
 edition = "2024"
 authors = ["Unanimus"]
 license = "MIT"
@@ -20,7 +20,7 @@ slipway-industry = { path = "crates/industry" }
 base64 = "0.23.1"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "accesskit", "clipboard"] }
 getrandom = "0.4.3"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -45,6 +45,7 @@ slipway-industry.workspace = true
 eframe.workspace = true
 image.workspace = true
 rfd.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [profile.release]

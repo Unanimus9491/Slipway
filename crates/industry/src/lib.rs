@@ -1352,7 +1352,24 @@ fn blueprint_row(ui: &mut Ui, e: &Entry, owned: Owned, fav: bool, icons: &mut Ic
 }
 
 fn shopping_list(ui: &mut Ui, s: &Shopping, root: &plan::Node, sh: &Shared, icons: &mut Icons) {
-    ui.label(RichText::new("Shopping list").font(font_bold(15.0)));
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Shopping list").font(font_bold(15.0)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // one click copies the list for EVE's multibuy, Janice etc.; says "Copied ✓" for 2 seconds
+            let key = egui::Id::unique("shopping_copied_at");
+            let now = ui.input(|i| i.time);
+            let copied = ui.ctx().data(|d| d.get_temp::<f64>(key)).is_some_and(|t| now - t < 2.0);
+            let label = if copied { "Copied ✓" } else { "Copy list" };
+            let r = ui.add_enabled_ui(!s.items.is_empty(), |ui| shaped_button(ui, label, copied, 24.0)).inner;
+            if copied {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            if r.on_hover_text("Copy the list to paste into EVE's multibuy, Janice and similar tools").clicked() {
+                ui.ctx().copy_text(plan::shopping_text(s, &sh.recipes));
+                ui.ctx().data_mut(|d| d.insert_temp(key, now));
+            }
+        });
+    });
     ui.label(
         RichText::new(format!("Everything to buy for {} × {}, added up across the tree.", thousands(root.need), sh.recipes.name(root.product)))
             .color(MUTED)
