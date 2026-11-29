@@ -47,8 +47,18 @@ enum Dialog {
     Delete {
         id: u64,
     },
-    /// Leaving a new plan that was never saved.
+    /// Leaving a new plan that was never saved; then go to the `Pending` destination.
     KeepDraft,
+}
+
+/// Where to go once an unsaved draft is dealt with.
+#[derive(Clone, Copy)]
+enum Go {
+    Selection,
+    /// Back to the tool that sent us here (`IndustryTool::back_to`).
+    Back,
+    Start(u32),
+    Open(u64),
 }
 
 pub struct IndustryTool {
@@ -66,6 +76,14 @@ pub struct IndustryTool {
     /// One stage per item, quantities added up across the plan. In settings.json.
     merge: bool,
     settings_dirty: bool,
+    /// The tool that opened the current plan (e.g. "collection"): ‹ and mouse back return there.
+    back_to: Option<&'static str>,
+    /// Where to go after the Keep this plan? dialog.
+    pending: Go,
+    /// The saved plans changed since `Shared::plans` was last published.
+    plans_dirty: std::cell::Cell<bool>,
+    /// `Shared::rev` when `Shared::plans` was last published.
+    published_rev: u64,
 }
 
 fn now_unix() -> i64 {
@@ -103,6 +121,10 @@ impl IndustryTool {
             compact: sh.settings.get::<String>("industry_view").is_some_and(|v| v == "compact"),
             merge: sh.settings.get("industry_merge").unwrap_or(false),
             settings_dirty: false,
+            back_to: None,
+            pending: Go::Selection,
+            plans_dirty: std::cell::Cell::new(true),
+            published_rev: 0,
         };
         if sh.test {
             if let Ok(v) = std::env::var("BPO_TEST_VIEW") {
@@ -127,6 +149,7 @@ impl IndustryTool {
     }
 
     fn save_plans(&self) {
+        self.plans_dirty.set(true);
         if let Ok(json) = serde_json::to_vec_pretty(&self.plans) {
             let _ = slipway_core::gamedata::atomic_write(&self.dir.join(PLANS_FILE), &json);
         }
@@ -177,14 +200,56 @@ impl IndustryTool {
         self.save_plans();
     }
 
-    fn back_to_selection(&mut self) {
+    /// Leave the open plan for `to`, asking about an unsaved draft first.
+    fn go(&mut self, to: Go, sh: &mut Shared) {
+        let same = match (to, &self.open) {
+            (Go::Open(id), Some(o)) => o.saved && o.plan.id == id,
+            _ => false,
+        };
+        if same {
+            self.screen = Screen::Tree;
+            return;
+        }
         if self.open.as_ref().is_some_and(|o| !o.saved) {
+            self.pending = to;
             self.dialog = Dialog::KeepDraft;
             return;
         }
+        self.arrive(to, sh);
+    }
+
+    /// Go to `to` now (any draft was saved or discarded).
+    fn arrive(&mut self, to: Go, sh: &mut Shared) {
         self.screen = Screen::Selection;
         self.open = None;
         self.selected = None;
+        match to {
+            Go::Selection => self.back_to = None,
+            Go::Back => {
+                if let Some(id) = self.back_to.take() {
+                    sh.requests.push(Request::OpenTool(id));
+                }
+            }
+            Go::Start(bp) => self.new_plan(sh, bp),
+            Go::Open(id) => {
+                if let Some(p) = self.plans.iter().find(|p| p.id == id).cloned() {
+                    self.open_plan(p, true);
+                }
+            }
+        }
+    }
+
+    /// ‹ in the worktree (and mouse back): to the tool that sent us here, else plan selection.
+    fn leave_tree(&mut self, sh: &mut Shared) {
+        self.go(if self.back_to.is_some() { Go::Back } else { Go::Selection }, sh);
+    }
+
+    fn back_label(&self) -> &'static str {
+        match self.back_to {
+            Some("collection") => "‹ Blueprint Collection",
+            Some(_) => "‹ Back",
+            None => "‹ Plan selection",
+        }
     }
 
     // ------------------------------------------------------------------ plan selection
@@ -278,8 +343,8 @@ impl IndustryTool {
         let Some(graph) = graph else {
             ui.add_space(40.0);
             ui.label(RichText::new("This plan's product can't be built with the current game data.").color(MUTED));
-            if shaped_button(ui, "‹ Plan selection", false, 30.0).clicked() {
-                self.back_to_selection();
+            if shaped_button(ui, self.back_label(), false, 30.0).clicked() {
+                self.leave_tree(sh);
             }
             return;
         };
@@ -304,9 +369,10 @@ impl IndustryTool {
             ui,
             |ui| {
                 sh.update_banner(ui);
+                let back_label = self.back_label();
                 let o = self.open.as_mut().expect("open plan");
                 ui.horizontal(|ui| {
-                    if shaped_button(ui, "‹ Plan selection", false, 30.0).clicked() {
+                    if shaped_button(ui, back_label, false, 30.0).clicked() {
                         back = true;
                     }
                     ui.add_space(6.0);
@@ -418,7 +484,7 @@ impl IndustryTool {
             self.changed();
         }
         if back {
-            self.back_to_selection();
+            self.leave_tree(sh);
         }
     }
 
@@ -692,17 +758,16 @@ impl IndustryTool {
                     });
                 });
                 match answer {
-                    Some(1) => {
-                        self.save_open();
+                    Some(n @ (1 | 2)) => {
+                        if n == 1 {
+                            self.save_open();
+                        } else {
+                            self.open = None;
+                        }
                         self.dialog = Dialog::None;
-                        self.back_to_selection();
+                        let to = std::mem::replace(&mut self.pending, Go::Selection);
+                        self.arrive(to, sh);
                         return;
-                    }
-                    Some(2) => {
-                        self.open = None;
-                        self.screen = Screen::Selection;
-                        self.selected = None;
-                        close = true;
                     }
                     Some(_) => close = true,
                     None => close |= r.should_close(),
@@ -861,6 +926,32 @@ impl Tool for IndustryTool {
 
     fn tick(&mut self, sh: &mut Shared) {
         self.icons.poll(&sh.ctx);
+        // Tell the other tools which saved plans use each blueprint.
+        if self.plans_dirty.get() || self.published_rev != sh.rev {
+            let own = Ownership { originals: &sh.collection.originals, copies: &sh.copies };
+            let view = plan::plans_view(&self.plans, &sh.recipes, &own);
+            if *sh.plans != view {
+                sh.plans = std::sync::Arc::new(view);
+            }
+            self.plans_dirty.set(false);
+            self.published_rev = sh.rev;
+        }
+    }
+
+    fn receive(&mut self, r: Request, from: Option<&'static str>, sh: &mut Shared) {
+        let to = match r {
+            Request::StartPlan(bp) => Go::Start(bp),
+            Request::OpenPlan(id) => Go::Open(id),
+            _ => return,
+        };
+        if matches!(self.dialog, Dialog::NewPlan { .. } | Dialog::Rename { .. } | Dialog::Delete { .. }) {
+            self.dialog = Dialog::None;
+        }
+        if matches!(self.dialog, Dialog::KeepDraft) {
+            return; // already asking about a draft
+        }
+        self.go(to, sh);
+        self.back_to = from.filter(|f| *f != "industry");
     }
 
     fn ui(&mut self, ui: &mut Ui, sh: &mut Shared) {
@@ -869,7 +960,7 @@ impl Tool for IndustryTool {
             let (esc, mouse_back) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.button_pressed(egui::PointerButton::Extra1)));
             match self.screen {
                 Screen::Tree if esc && self.selected.is_some() => self.selected = None,
-                Screen::Tree if mouse_back => self.back_to_selection(),
+                Screen::Tree if mouse_back => self.leave_tree(sh),
                 Screen::Selection if mouse_back => sh.requests.push(Request::Home),
                 _ => {}
             }
@@ -893,7 +984,7 @@ impl Tool for IndustryTool {
             ui.close();
         }
         if ui.add_enabled(matches!(self.screen, Screen::Tree), egui::Button::new("Plan selection")).clicked() {
-            self.back_to_selection();
+            self.go(Go::Selection, sh);
             ui.close();
         }
     }

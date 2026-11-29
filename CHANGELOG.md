@@ -3,6 +3,12 @@
 What's new in each version of Slipway. The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.6.2
+- Start a plan straight from Blueprint Collection: select a blueprint and press Start a plan at the bottom of the inspector to open it in the Industry Planner.
+- The inspector also lists every saved plan that uses the blueprint, either as the final product (Final) or as a built stage (Stage). Click one to open it. Hover a long plan name to see all of it.
+- Arriving from Blueprint Collection, the planner's back button (or the mouse back button) takes you straight back to the same blueprint.
+- Notes in the inspector are now collapsed by default, with a marker when a blueprint has some.
+
 ## 0.6.1
 - The Industry Planner is here. Pick any blueprint, owned or not, and see its full build chain, with the final product on the right and inputs flowing in from the left.
 - Click a gold-edged input to build it too, all the way down to raw materials. Set the quantity to make and every input down the chain updates.

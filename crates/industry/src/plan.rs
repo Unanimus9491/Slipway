@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use slipway_core::esi::SyncedCopy;
 use slipway_core::recipes::{Activity, Recipe, Recipes};
+use slipway_core::shared::{PlanRef, PlansView};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Deepest chain followed (guards against a recipe loop in odd game data).
@@ -267,6 +268,32 @@ fn build(plan: &Plan, recipes: &Recipes, own: &Ownership, product: u32, need: u6
         node.inputs.push(Input { type_id: m, qty, as_input: plan.as_input.contains(&p), path: p, buildable, owned });
     }
     Some(node)
+}
+
+/// Which saved plans build with each blueprint: the final product's blueprint, and the blueprint of
+/// every stage that's built (not bought or set back to As Input). Final product first, then most
+/// recently edited.
+pub fn plans_view(plans: &[Plan], recipes: &Recipes, own: &Ownership) -> PlansView {
+    fn walk(n: &Node, out: &mut BTreeMap<u32, bool>) {
+        for k in &n.kids {
+            out.entry(k.recipe.blueprint_id).or_insert(false);
+            walk(k, out);
+        }
+    }
+    let mut view = PlansView::default();
+    for p in plans {
+        let Some(t) = tree(p, recipes, own) else { continue };
+        let mut bps = BTreeMap::new();
+        bps.insert(t.recipe.blueprint_id, true);
+        walk(&t, &mut bps);
+        for (bp, final_product) in bps {
+            view.by_blueprint.entry(bp).or_default().push(PlanRef { id: p.id, name: p.name.clone(), final_product, edited: p.edited });
+        }
+    }
+    for list in view.by_blueprint.values_mut() {
+        list.sort_by_key(|r| (!r.final_product, std::cmp::Reverse(r.edited), r.id));
+    }
+    view
 }
 
 /// A stage in the worktree as drawn: the tree flattened, or (merged) one stage per item.
@@ -622,5 +649,24 @@ mod tests {
         let m = graph(&plan, &rec, &own, true).unwrap();
         assert!(m.nodes.iter().all(|n| n.node.product != GEAR));
         assert!(m.nodes[0].node.inputs.iter().any(|i| i.type_id == GEAR && i.as_input));
+    }
+
+    #[test]
+    fn plans_view_lists_final_and_built_stages() {
+        let (o, c) = nothing_owned();
+        let own = Ownership { originals: &o, copies: &c };
+        let r = recipes();
+        // Plan 1 builds the gear stage (but buys the alloy); plan 2 makes gears; plan 3 builds nothing.
+        let mut a = Plan::new(1, WIDGET, "Widgets".into(), 5, 100);
+        a.expand(&format!("{WIDGET}>{GEAR}"));
+        let b = Plan::new(2, GEAR, "Gears".into(), 10, 50);
+        let mut d = Plan::new(3, WIDGET, "Bought gears".into(), 1, 300);
+        d.expand(&format!("{WIDGET}>{GEAR}"));
+        d.set_as_input(&format!("{WIDGET}>{GEAR}"));
+        let v = plans_view(&[a, b, d], &r, &own);
+        let ids = |bp: u32| v.by_blueprint.get(&bp).map(|l| l.iter().map(|p| (p.id, p.final_product)).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(ids(1001), vec![(3, true), (1, true)], "both widget plans, newest first");
+        assert_eq!(ids(2001), vec![(2, true), (1, false)], "final first, then the built stage; As Input doesn't count");
+        assert_eq!(ids(3001), vec![], "alloy is only bought");
     }
 }

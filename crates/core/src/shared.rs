@@ -24,6 +24,21 @@ pub enum Request {
     OpenTool(&'static str),
     /// Download and rebuild the game data (File › Download / update game data).
     BuildGameData,
+    /// Open the Industry Planner on a new plan for this blueprint.
+    StartPlan(u32),
+    /// Open the Industry Planner on this saved plan.
+    OpenPlan(u64),
+}
+
+impl Request {
+    /// The tool a hand-off request is for: the shell opens it and passes the request on
+    /// ([`crate::tool::Tool::receive`]).
+    pub fn target(&self) -> Option<&'static str> {
+        match self {
+            Request::StartPlan(_) | Request::OpenPlan(_) => Some("industry"),
+            _ => None,
+        }
+    }
 }
 
 /// What Blueprint Collection shares with the other tools, so they can use it without depending on
@@ -34,6 +49,25 @@ pub struct CollectionView {
     pub favourites: BTreeSet<u32>,
     /// Originals you own (ticked by hand or synced): blueprint type → (ME, TE).
     pub originals: HashMap<u32, (u8, u8)>,
+}
+
+/// A saved plan that uses a blueprint, as listed in Blueprint Collection's inspector.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanRef {
+    pub id: u64,
+    pub name: String,
+    /// The blueprint makes the plan's final product (otherwise it makes a built stage).
+    pub final_product: bool,
+    /// Unix time of the plan's last change.
+    pub edited: i64,
+}
+
+/// What Industry Planner shares with the other tools: which saved plans use each blueprint.
+/// Published by the planner whenever its plans (or the recipes) change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlansView {
+    /// Blueprint type → plans that build with it: final product first, then most recently edited.
+    pub by_blueprint: HashMap<u32, Vec<PlanRef>>,
 }
 
 #[derive(Default)]
@@ -59,6 +93,8 @@ pub struct Shared {
     pub details: Arc<HashMap<u32, Vec<SyncedOriginal>>>,
     /// Favourites and owned originals, from Blueprint Collection.
     pub collection: Arc<CollectionView>,
+    /// Which saved plans use each blueprint, from Industry Planner.
+    pub plans: Arc<PlansView>,
     /// Blueprint copies from the last sync, by blueprint type.
     pub copies: Arc<HashMap<u32, Vec<SyncedCopy>>>,
     pub jobs: Arc<Vec<Job>>,
@@ -92,6 +128,7 @@ impl Shared {
             details: Arc::new(esi::load_details(&esi::details_path(&dir))),
             copies: Arc::new(esi::load_copies(&esi::copies_path(&dir))),
             collection: Arc::new(CollectionView::default()),
+            plans: Arc::new(PlansView::default()),
             jobs: Arc::new(esi::load_jobs(&esi::jobs_path(&dir))),
             rev: 1,
             settings: Settings::load(&dir),

@@ -304,6 +304,17 @@ impl SlipwayApp {
                     }
                 }
                 Request::BuildGameData => self.start_build(None),
+                r @ (Request::StartPlan(_) | Request::OpenPlan(_)) => {
+                    let from = match self.screen {
+                        Screen::Tool(i) => self.tools.get(i).map(|t| t.id()),
+                        _ => None,
+                    };
+                    let target = r.target();
+                    if let Some(i) = self.tools.iter().position(|t| Some(t.id()) == target) {
+                        self.open_tool(i);
+                        self.tools[i].receive(r, from, &mut self.sh);
+                    }
+                }
             }
         }
     }

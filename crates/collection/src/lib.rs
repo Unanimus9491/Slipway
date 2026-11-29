@@ -11,7 +11,7 @@ use slipway_core::esi::{self, Account, SyncResult, SyncedOriginal};
 use slipway_core::gamedata::{self as data, Entry, ME_MAX, TABS, TE_MAX};
 use slipway_core::icons::Icons;
 use slipway_core::settings::Settings;
-use slipway_core::shared::{CollectionView, Request, Shared};
+use slipway_core::shared::{CollectionView, PlanRef, Request, Shared};
 use slipway_core::theme::*;
 use slipway_core::widgets::*;
 use eframe::egui::{
@@ -120,6 +120,10 @@ pub struct CollectionTool {
     groups: Vec<String>,
     selected: Option<u32>,
     notes: (u32, String),
+    /// The inspector's Notes section is open. Collapsed by default; stays as set for the session.
+    notes_open: bool,
+    /// Height of the inspector's planner footer content, measured last frame.
+    footer_h: f32,
     dialog: Dialog,
     /// Automated screenshot run: animations jump ahead so the sweep is mid-card.
     test: bool,
@@ -167,6 +171,8 @@ impl CollectionTool {
             groups: Vec::new(),
             selected: None,
             notes: (0, String::new()),
+            notes_open: false,
+            footer_h: 60.0,
             dialog: Dialog::None,
             test: sh.test,
             animating: false,
@@ -1347,16 +1353,59 @@ impl CollectionTool {
             self.coll.edit(e.id, Edit::Ignored(ignored));
         }
         ui.add_space(8.0);
-        ui.label("Notes");
-        let resp = ui.add(
-            egui::TextEdit::multiline(&mut self.notes.1)
-                .hint_text("Where it is, what you paid, plans…")
-                .desired_width(f32::INFINITY)
-                .desired_rows(8),
-        );
-        if resp.changed() {
-            self.coll.edit(e.id, Edit::Notes(self.notes.1.clone()));
+        if notes_header(ui, self.notes_open, !self.notes.1.trim().is_empty()).clicked() {
+            self.notes_open = !self.notes_open;
         }
+        if self.notes_open {
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut self.notes.1)
+                    .hint_text("Where it is, what you paid, plans…")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(8),
+            );
+            if resp.changed() {
+                self.coll.edit(e.id, Edit::Notes(self.notes.1.clone()));
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The inspector's pinned footer: Start a plan, and the saved plans that use this blueprint.
+    fn planner_footer(&mut self, ui: &mut Ui, sh: &mut Shared, bp: u32) {
+        ui.label(RichText::new("INDUSTRY PLANNER").font(font_bold(11.0)).color(MUTED));
+        ui.add_space(4.0);
+        let has_recipe = sh.recipes.for_blueprint(bp).is_some();
+        if start_plan_button(ui, has_recipe).clicked() {
+            sh.requests.push(Request::StartPlan(bp));
+        }
+        if !has_recipe {
+            ui.add_space(2.0);
+            ui.label(RichText::new("Needs a game data update: no recipe found for this blueprint.").color(MUTED).font(font(11.5)));
+        }
+        let plans = sh.plans.clone();
+        let Some(list) = plans.by_blueprint.get(&bp).filter(|l| !l.is_empty()) else { return };
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("OPEN IN PLANNER").font(font_bold(11.0)).color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let n = list.len();
+                ui.label(RichText::new(format!("{n} plan{}", if n == 1 { "" } else { "s" })).font(font(11.0)).color(MUTED));
+            });
+        });
+        ui.add_space(2.0);
+        // Four rows show; more scroll.
+        let rows = list.len().min(4) as f32;
+        let rows_h = rows * PLAN_ROW_H + (rows - 1.0) * PLAN_ROW_GAP;
+        // A solid scroll bar takes its own strip, so it never covers the chevrons.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical().id_salt("plan_refs").min_scrolled_height(rows_h).max_height(rows_h).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = PLAN_ROW_GAP;
+            for r in list {
+                if plan_row(ui, r, self.test).clicked() {
+                    sh.requests.push(Request::OpenPlan(r.id));
+                }
+            }
+        });
     }
 
     fn ownership_controls(&mut self, ui: &mut Ui, e: &Entry, s: &State) {
@@ -1513,9 +1562,27 @@ impl Tool for CollectionTool {
 
         egui::Panel::right("detail")
             .exact_size(300.0)
-            .frame(egui::Frame::new().fill(CHARCOAL).inner_margin(egui::Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, BORDER)))
+            .frame(egui::Frame::new().fill(CHARCOAL).stroke(Stroke::new(1.0, BORDER)))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.detail(ui));
+                // Pinned footer first, so the details scroll in the space above it.
+                if let Some(bp) = self.selected.filter(|id| self.entry_by_id(*id).is_some()) {
+                    // Sized to last frame's content (a bottom panel doesn't grow to fit by itself).
+                    let foot = egui::Panel::bottom("detail_planner")
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .exact_size(self.footer_h + 22.0)
+                        .frame(egui::Frame::new().fill(FOOTER_BG).inner_margin(egui::Margin { left: 14, right: 14, top: 10, bottom: 12 }))
+                        .show(ui, |ui| ui.scope(|ui| self.planner_footer(ui, sh, bp)).response.rect.height());
+                    if (foot.inner - self.footer_h).abs() > 0.5 {
+                        self.footer_h = foot.inner;
+                        ui.ctx().request_repaint();
+                    }
+                    let r = foot.response.rect;
+                    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
+                }
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.detail(ui));
+                });
             });
         egui::CentralPanel::default_margins()
             .frame(egui::Frame::new().fill(GROUND).inner_margin(egui::Margin { left: 16, right: 8, top: 6, bottom: 0 }))
@@ -1654,4 +1721,127 @@ mod tests {
         assert_eq!(fmt_thousands(4210), "4,210");
         assert_eq!(fmt_thousands(1234567), "1,234,567");
     }
+}
+
+// ---------------------------------------------------------------------- inspector: notes + planner footer
+const FOOTER_BG: Color32 = Color32::from_rgb(0x1f, 0x1d, 0x1c);
+const PLAN_ROW_H: f32 = 32.0;
+const PLAN_ROW_GAP: f32 = 4.0;
+/// Border of the Final tag.
+const FINAL_TAG: Color32 = Color32::from_rgb(0x6b, 0x54, 0x20);
+
+/// "▸ Notes" header; a gold "● has notes" marker when collapsed and there's something in it.
+fn notes_header(ui: &mut Ui, open: bool, has_notes: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    let c = if resp.hovered() { GOLD_PALE } else { TEXT };
+    let a = pos2(r.left() + 5.0, r.center().y);
+    let tri = if open {
+        vec![a + vec2(-4.0, -2.5), a + vec2(4.0, -2.5), a + vec2(0.0, 3.0)]
+    } else {
+        vec![a + vec2(-2.5, -4.0), a + vec2(3.0, 0.0), a + vec2(-2.5, 4.0)]
+    };
+    p.add(egui::Shape::convex_polygon(tri, if resp.hovered() { GOLD_PALE } else { MUTED }, Stroke::NONE));
+    p.text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, "Notes", font(13.0), c);
+    if has_notes && !open {
+        let g = p.layout_no_wrap("has notes".into(), font(11.0), GOLD_PALE);
+        let x = r.right() - g.size().x;
+        p.circle_filled(pos2(x - 8.0, r.center().y), 2.5, GOLD_PALE);
+        p.galley(pos2(x, r.center().y - g.size().y / 2.0), g, GOLD_PALE);
+    }
+    resp
+}
+
+/// Full-width gold "+ Start a plan" button (greyed out without a recipe).
+fn start_plan_button(ui: &mut Ui, enabled: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    let fill = match (enabled, resp.hovered()) {
+        (false, _) => SLOT_BORDER,
+        (true, true) => GOLD_PALE,
+        (true, false) => GOLD,
+    };
+    shape_fill(ui.painter(), r, 6.0, CUT_SMALL, fill);
+    let (text, color) = if enabled { ("+  Start a plan", GROUND) } else { ("Start a plan", MUTED) };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, text, font_bold(13.5), color);
+    if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
+}
+
+/// How far (0..=1) a hovered name has slid, `t` seconds after the hover began: a short pause, slide
+/// to the end, hold, slide back, hold, repeat.
+fn marquee_pos(t: f64, travel: f64) -> f32 {
+    const DELAY: f64 = 0.35;
+    const HOLD: f64 = 0.6;
+    let ease = |x: f64| x * x * (3.0 - 2.0 * x);
+    let cycle = 2.0 * (travel + HOLD);
+    let t = (t - DELAY).max(0.0) % cycle;
+    let f = if t < HOLD {
+        0.0
+    } else if t < HOLD + travel {
+        ease((t - HOLD) / travel)
+    } else if t < 2.0 * HOLD + travel {
+        1.0
+    } else {
+        1.0 - ease((t - 2.0 * HOLD - travel) / travel)
+    };
+    f as f32
+}
+
+/// A soft edge: `bg` fading in from transparent across `r`, towards the right (or left).
+fn fade(p: &egui::Painter, r: Rect, bg: Color32, to_right: bool) {
+    let (l, rt) = if to_right { (Color32::TRANSPARENT, bg) } else { (bg, Color32::TRANSPARENT) };
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), l);
+    m.colored_vertex(r.right_top(), rt);
+    m.colored_vertex(r.right_bottom(), rt);
+    m.colored_vertex(r.left_bottom(), l);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(m);
+}
+
+/// One "Open in planner" row: Final/Stage tag, the plan's name (fades out if too long, and slides
+/// across on hover), and a chevron.
+fn plan_row(ui: &mut Ui, plan: &PlanRef, test: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), PLAN_ROW_H), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if hovered { SLOT_LIT } else { SLOT };
+    let p = ui.painter();
+    shape(p, r, 4.0, 5.0, bg, Stroke::new(1.0, if hovered { GOLD_PALE } else { SLOT_BORDER }));
+    // tag
+    let (tag, tag_c, tag_b) = if plan.final_product { ("Final", GOLD_PALE, FINAL_TAG) } else { ("Stage", MUTED, Color32::from_rgb(0x4a, 0x44, 0x3e)) };
+    let g = p.layout_no_wrap(tag.into(), font(10.5), tag_c);
+    let tr = Rect::from_min_size(pos2(r.left() + 8.0, r.center().y - 8.0), vec2(40.0, 16.0)); // same width for both, so names line up
+    p.rect_stroke(tr, 2.0, Stroke::new(1.0, tag_b), egui::StrokeKind::Inside);
+    p.galley(tr.center() - g.size() / 2.0, g, tag_c);
+    // chevron
+    p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, "›", font_bold(15.0), GOLD_PALE);
+    // name
+    let area = Rect::from_min_max(pos2(tr.right() + 8.0, r.top()), pos2(r.right() - 22.0, r.bottom()));
+    let g = p.layout_no_wrap(plan.name.clone(), font(12.5), TEXT);
+    let over = g.size().x - area.width();
+    let key = resp.id.with("marquee");
+    let slide = over > 1.0 && hovered && animations() && !test;
+    let mut x = 0.0;
+    if slide {
+        let now = ui.input(|i| i.time);
+        let start = ui.ctx().memory_mut(|m| *m.data.get_temp_mut_or_insert_with(key, || now));
+        let shift = over + 16.0;
+        let travel = (shift as f64 / 40.0).max(1.6); // about 40 px a second
+        x = -shift * marquee_pos(now - start, travel);
+        ui.ctx().request_repaint();
+    } else {
+        ui.ctx().memory_mut(|m| m.data.remove::<f64>(key));
+    }
+    let clip = p.with_clip_rect(area.intersect(p.clip_rect()));
+    clip.galley(pos2(area.left() + x, r.center().y - g.size().y / 2.0), g, TEXT);
+    if over > 1.0 {
+        fade(&clip, Rect::from_min_max(pos2(area.right() - 22.0, r.top() + 1.0), pos2(area.right(), r.bottom() - 1.0)), bg, true);
+        if slide {
+            fade(&clip, Rect::from_min_max(pos2(area.left(), r.top() + 1.0), pos2(area.left() + 14.0, r.bottom() - 1.0)), bg, false);
+        }
+    }
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    // With animations off, the whole name shows as a tooltip instead.
+    if over > 1.0 && !animations() { resp.on_hover_text(&plan.name) } else { resp }
 }

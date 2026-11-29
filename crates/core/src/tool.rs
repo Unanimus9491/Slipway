@@ -4,7 +4,7 @@
 
 use crate::esi::SyncResult;
 use crate::settings::Settings;
-use crate::shared::Shared;
+use crate::shared::{Request, Shared};
 use eframe::egui::{self, Ui};
 
 /// What a tool's hub tile shows.
@@ -56,6 +56,9 @@ pub trait Tool {
     }
     /// Save the tool's data now (closing, or about to update).
     fn save(&mut self) {}
+    /// A request handed over by another tool (see [`Request::target`]). The shell has already
+    /// switched to this tool; `from` is the ID of the tool that sent it.
+    fn receive(&mut self, _r: Request, _from: Option<&'static str>, _sh: &mut Shared) {}
     /// Something to draw over everything (the tool's dialogs). Only called while it's showing.
     fn dialogs(&mut self, _ctx: &egui::Context, _sh: &mut Shared) {}
 }
