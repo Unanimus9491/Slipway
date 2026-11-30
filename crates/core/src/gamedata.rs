@@ -154,6 +154,89 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(tmp, path)
 }
 
+// ----------------------------------------------------------------------------- reading data files safely
+/// Files set aside this session because they couldn't be read: "plans.json → plans.corrupt-….json".
+/// The shell shows them once at start-up (`take_set_aside`).
+static SET_ASIDE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Reads a JSON data file the user would lose work in (plans, settings, logins, collection).
+/// Missing file → `None` (a normal fresh start). A file that exists but can't be read or parsed
+/// (damaged, or written by a newer version) is first copied aside as
+/// `<name>.corrupt-<YYYYMMDD-HHMMSS>.json`, never over an earlier copy, and noted for the start-up
+/// message; then `None`, so the app starts empty instead of failing. The original stays recoverable.
+pub fn load_or_set_aside<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => String::new(), // unreadable (e.g. not UTF-8): set it aside like a parse failure
+    };
+    if !text.is_empty()
+        && let Ok(v) = serde_json::from_str(&text)
+    {
+        return Some(v);
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let note = match set_aside_path(path).and_then(|to| fs::copy(path, &to).ok().map(|_| to)) {
+        Some(to) => format!("{name} → {}", to.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        None => format!("{name} (couldn't make a copy)"),
+    };
+    if let Ok(mut g) = SET_ASIDE.lock() {
+        g.push(note);
+    }
+    None
+}
+
+/// The files set aside so far, emptying the list.
+pub fn take_set_aside() -> Vec<String> {
+    SET_ASIDE.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+}
+
+/// `plans.json` → `plans.corrupt-20261201-093000.json` (then `-2`, `-3`… if that exists).
+fn set_aside_path(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let base = format!("{stem}.corrupt-{}", stamp(secs));
+    (1..1000).map(|i| if i == 1 { format!("{base}.json") } else { format!("{base}-{i}.json") }).map(|n| path.with_file_name(n)).find(|p| !p.exists())
+}
+
+/// UTC "YYYYMMDD-HHMMSS" from Unix seconds (no date crate needed).
+fn stamp(secs: u64) -> String {
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    // days since 1970-01-01 → civil date (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Fewest blueprints a real game data build can have (EVE has thousands).
+pub const MIN_BLUEPRINTS: usize = 1000;
+
+/// Checks a fresh game data build before it replaces the current one. A real patch never removes
+/// a fifth of all blueprints or recipes, so a big drop means CCP changed the data format and rows
+/// were skipped: keep the old data instead (resilience rule: never replace good data with a partial build).
+pub fn check_new_data(new_blueprints: usize, new_recipes: usize, cur_blueprints: usize, cur_recipes: usize) -> Result<(), String> {
+    let short = |new: usize, cur: usize| new * 5 < cur * 4; // under 80%
+    if new_blueprints < MIN_BLUEPRINTS || short(new_blueprints, cur_blueprints) || short(new_recipes, cur_recipes) {
+        let had = if cur_blueprints > 0 {
+            format!(", you have {cur_blueprints} ({cur_recipes} recipes)")
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "The new game data looks incomplete: {new_blueprints} blueprints ({new_recipes} recipes){had}.\n\n\
+             Your existing data was kept. CCP may have changed the data format, so Tetherworks may need an update."
+        ));
+    }
+    Ok(())
+}
+
 // ----------------------------------------------------------------------------- blueprint entries
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -540,6 +623,58 @@ pub fn spawn_build(zip_path: Option<PathBuf>, ctx: eframe::egui::Context) -> Pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamps_dates() {
+        assert_eq!(stamp(0), "19700101-000000");
+        assert_eq!(stamp(1_796_119_200), "20261201-100000");
+        assert_eq!(stamp(951_782_400), "20000229-000000"); // leap day
+    }
+
+    #[test]
+    fn sets_aside_unreadable_files() {
+        let dir = std::env::temp_dir().join(format!("tetherworks-test-aside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plans.json");
+        // missing: a normal fresh start, nothing set aside
+        assert_eq!(load_or_set_aside::<Vec<u32>>(&path), None);
+        // readable
+        fs::write(&path, "[1,2]").unwrap();
+        assert_eq!(load_or_set_aside::<Vec<u32>>(&path), Some(vec![1, 2]));
+        // damaged twice: two separate copies, original left in place
+        fs::write(&path, "[1,2").unwrap();
+        assert_eq!(load_or_set_aside::<Vec<u32>>(&path), None);
+        fs::write(&path, "{\"not\":\"a list\"}").unwrap();
+        assert_eq!(load_or_set_aside::<Vec<u32>>(&path), None);
+        let mut copies: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("plans.corrupt-"))
+            .collect();
+        copies.sort();
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        let texts: Vec<String> = copies.iter().map(|n| fs::read_to_string(dir.join(n)).unwrap()).collect();
+        assert!(texts.contains(&"[1,2".to_string()) && texts.contains(&"{\"not\":\"a list\"}".to_string()));
+        assert!(path.exists(), "original kept");
+        let notes: Vec<String> = take_set_aside().into_iter().filter(|n| n.starts_with("plans.json → plans.corrupt-")).collect();
+        assert_eq!(notes.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_incomplete_game_data() {
+        assert!(check_new_data(4870, 4300, 4870, 4300).is_ok(), "same size");
+        assert!(check_new_data(4900, 4350, 4870, 4300).is_ok(), "a patch adding blueprints");
+        assert!(check_new_data(4000, 3500, 4870, 4300).is_ok(), "small drop is fine");
+        assert!(check_new_data(4870, 4300, 0, 0).is_ok(), "first run");
+        assert!(check_new_data(312, 300, 4870, 4300).is_err(), "big drop");
+        assert!(check_new_data(3800, 4300, 4870, 4300).is_err(), "blueprints under 80%");
+        assert!(check_new_data(4870, 1000, 4870, 4300).is_err(), "recipes under 80%");
+        assert!(check_new_data(0, 0, 0, 0).is_err(), "nothing at all, even on a first run");
+        let e = check_new_data(312, 300, 4870, 4300).unwrap_err();
+        assert!(e.contains("312 blueprints") && e.contains("you have 4870") && e.contains("existing data was kept"));
+    }
     #[test]
     fn ship_tree_order() {
         let mut groups = vec!["Titan", "Battleship", "Zzz New Hull", "Frigate", "Interceptor", "Cruiser"];
@@ -596,6 +731,34 @@ mod tests {
 mod build_tests {
     use super::*;
     use std::io::Write;
+
+    /// If CCP renames a field, rows parse as empty: the build "works" but finds nothing, and the
+    /// check must reject it so the old data is kept.
+    #[test]
+    fn renamed_sde_field_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("tetherworks-test-sde-mangled-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("sde.zip");
+        let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        let files = [
+            ("sde/categories.jsonl", r#"{"_key":6,"name":{"en":"Ship"},"published":true}"#),
+            ("sde/groups.jsonl", r#"{"_key":25,"name":{"en":"Frigate"},"categoryID":6,"published":true}"#),
+            ("sde/types.jsonl", r#"{"_key":587,"name":{"en":"Rifter"},"groupID":25,"published":true,"portionSize":1}
+{"_key":691,"name":{"en":"Rifter Blueprint"},"groupID":105,"published":true,"portionSize":1}"#),
+            // "activities" renamed: every blueprint row parses with no activities
+            ("sde/blueprints.jsonl", r#"{"_key":691,"maxProductionLimit":10,"activityList":{"manufacturing":{"time":1,"products":[{"typeID":587,"quantity":1}]}}}"#),
+        ];
+        for (name, body) in files {
+            z.start_file(name, opts).unwrap();
+            z.write_all(body.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        let data = build_dataset(&path, &Default::default()).unwrap();
+        assert!(data.entries.is_empty());
+        assert!(check_new_data(data.entries.len(), data.recipes.recipes.len(), 4870, 4300).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn builds_from_sde_layout() {

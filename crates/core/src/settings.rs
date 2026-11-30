@@ -15,14 +15,8 @@ pub struct Settings {
 impl Settings {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("settings.json");
-        let map = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| match v {
-                Value::Object(m) => Some(m),
-                _ => None,
-            })
-            .unwrap_or_default();
+        // An unreadable file is copied aside (and reported at start-up) rather than lost.
+        let map = super::gamedata::load_or_set_aside::<Map<String, Value>>(&path).unwrap_or_default();
         Self { path, map }
     }
 

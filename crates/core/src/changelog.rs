@@ -14,13 +14,20 @@ pub fn releases() -> Vec<Release> {
     parse(TEXT)
 }
 
-/// Splits a changelog into its `## <version>` sections. Text before the first one is ignored.
+/// Splits a changelog into its `## <version>` sections. Text before the first one is ignored, and so
+/// is a `## Unreleased` section: work collects there until a release gives it a version number.
 fn parse(text: &str) -> Vec<Release> {
     let mut out: Vec<Release> = Vec::new();
+    let mut unreleased = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("## ") {
             let version = rest.split_whitespace().next().unwrap_or_default().trim_start_matches('v').to_string();
-            out.push(Release { version, notes: String::new() });
+            unreleased = version.eq_ignore_ascii_case("unreleased");
+            if !unreleased {
+                out.push(Release { version, notes: String::new() });
+            }
+        } else if unreleased {
+            continue;
         } else if let Some(r) = out.last_mut() {
             r.notes.push_str(line);
             r.notes.push('\n');
@@ -44,6 +51,9 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert_eq!(r[0], Release { version: "1.2.0".into(), notes: "- New\n- Also new".into() });
         assert_eq!(r[1].version, "1.1.0");
+        // work in progress isn't a release
+        let r = parse("## Unreleased\n- Not out yet\n\n## 1.2.0\n- New\n");
+        assert_eq!(r, [Release { version: "1.2.0".into(), notes: "- New".into() }]);
     }
 
     /// Guards the version bump: a release can't ship without its changelog entry.

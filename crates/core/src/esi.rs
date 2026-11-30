@@ -39,7 +39,7 @@ pub struct Account {
 }
 
 pub fn load_accounts(path: &Path) -> Vec<Account> {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    crate::gamedata::load_or_set_aside(path).unwrap_or_default()
 }
 
 pub fn save_accounts(path: &Path, accounts: &[Account]) {

@@ -52,6 +52,9 @@ pub struct TetherworksApp {
     test: Option<TestHook>,
     /// The hub's links (and their site icons, add/edit dialog, drag state).
     hub: hub::HubState,
+    /// Data files that couldn't be read at start-up and were copied aside: shown once, after
+    /// any other start-up message.
+    set_aside: Vec<String>,
 }
 
 impl TetherworksApp {
@@ -98,6 +101,7 @@ impl TetherworksApp {
             checked_updates: false,
             started_sync: false,
             test: None,
+            set_aside: data::take_set_aside(),
         };
         if let Some(out) = std::env::var_os("BPO_SCREENSHOT") {
             // BPO_TEST_SCREEN=hub shows the hub, or a tool's ID (e.g. "industry") opens that tool.
@@ -179,6 +183,12 @@ impl TetherworksApp {
         self.build = None;
         match result {
             Ok(dataset) => {
+                // A build that lost lots of blueprints or recipes (CCP changed the format) keeps the old data.
+                let (cur_bps, cur_recipes) = (self.sh.entries.len(), self.sh.recipes.recipes.len());
+                if let Err(e) = data::check_new_data(dataset.entries.len(), dataset.recipes.recipes.len(), cur_bps, cur_recipes) {
+                    self.dialog = Dialog::Message { title: "Game data not updated".into(), body: e };
+                    return;
+                }
                 let path = self.sh.dir.join("bpos.json");
                 if let Ok(json) = serde_json::to_vec(&dataset.entries) {
                     let _ = data::atomic_write(&path, &json);
@@ -486,6 +496,19 @@ impl TetherworksApp {
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
+        }
+        if matches!(self.dialog, Dialog::None) && !self.set_aside.is_empty() {
+            let files = std::mem::take(&mut self.set_aside).iter().map(|n| format!("• {n}")).collect::<Vec<_>>().join("\n");
+            self.dialog = Dialog::Message {
+                title: "Some saved data couldn't be read".into(),
+                body: format!(
+                    "These files couldn't be read, so Tetherworks started without them. Nothing was deleted: \
+                     each was copied in your data folder ({}):\n\n{files}\n\n\
+                     If one came from a newer version of Tetherworks, updating will read it again \
+                     (rename the copy back to its original name with Tetherworks closed).",
+                    self.sh.dir.display()
+                ),
+            };
         }
         let mut close = false;
         match &self.dialog {

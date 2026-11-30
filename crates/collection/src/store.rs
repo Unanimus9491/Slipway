@@ -71,15 +71,8 @@ pub struct Collection {
 
 impl Collection {
     pub fn load(path: PathBuf) -> Self {
-        let mut states = BTreeMap::new();
-        if let Ok(text) = fs::read_to_string(&path) {
-            match serde_json::from_str(&text) {
-                Ok(s) => states = s,
-                Err(_) => {
-                    let _ = fs::copy(&path, path.with_extension("corrupt.json"));
-                }
-            }
-        }
+        // An unreadable file is copied aside (and reported at start-up) rather than lost.
+        let states = tetherworks_core::gamedata::load_or_set_aside(&path).unwrap_or_default();
         Self { path, states, default: State::default(), dirty_since: None, revision: 0 }
     }
 

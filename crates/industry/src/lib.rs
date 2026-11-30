@@ -170,7 +170,8 @@ fn edited_ago(t: i64, now: i64) -> String {
 impl IndustryTool {
     pub fn new(sh: &Shared) -> Self {
         let dir = sh.dir.clone();
-        let plans: Vec<Plan> = std::fs::read_to_string(dir.join(PLANS_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // An unreadable plans file is copied aside (and reported at start-up) rather than lost.
+        let plans: Vec<Plan> = tetherworks_core::gamedata::load_or_set_aside(&dir.join(PLANS_FILE)).unwrap_or_default();
         let mut tool = Self {
             icons: Icons::new(dir.join("icons"), sh.ctx.clone()),
             dir,
