@@ -194,6 +194,10 @@ impl TetherworksApp {
                     let _ = data::atomic_write(&path, &json);
                 }
                 let _ = dataset.recipes.save(&self.sh.dir.join("recipes.json"));
+                if let Ok(json) = serde_json::to_vec(&dataset.skills) {
+                    let _ = data::atomic_write(&self.sh.dir.join(data::SKILL_TYPES_FILE), &json);
+                }
+                self.sh.skill_types = Arc::new(dataset.skills);
                 let n = dataset.entries.len();
                 self.sh.entries = Arc::new(data::load_entries(&path).unwrap_or(dataset.entries));
                 self.sh.recipes = Arc::new(dataset.recipes);
@@ -256,18 +260,29 @@ impl TetherworksApp {
             esi::save_jobs(&esi::jobs_path(&sh.dir), &r.jobs);
             esi::save_details(&esi::details_path(&sh.dir), &r.details);
             esi::save_copies(&esi::copies_path(&sh.dir), &r.copies);
+            // skills: replace the synced characters', keep the rest (e.g. not logged in again yet)
+            let skills = Arc::make_mut(&mut sh.skills);
+            for (id, s) in &r.skills {
+                skills.insert(*id, s.clone());
+            }
+            skills.retain(|id, _| sh.accounts.iter().any(|a| a.character_id == *id));
+            esi::save_skills(&esi::skills_path(&sh.dir), &sh.skills);
             sh.copies = Arc::new(r.copies.clone());
             sh.jobs = Arc::new(r.jobs.clone());
             sh.details = Arc::new(r.details.clone());
             let now = now_hhmm();
             sh.sync_status = if changes.is_empty() { format!("Synced {now}") } else { format!("Synced {now} · {}", changes.join(" · ")) };
             sh.last_synced = Some(now);
-            if !r.without_job_scope.is_empty() {
-                sh.sync_status += " · log in again for research";
+            // characters whose login predates research jobs, or skills and PI: one notice
+            let mut again: Vec<String> = r.without_job_scope.iter().chain(&r.without_new_scopes).cloned().collect();
+            again.sort();
+            again.dedup();
+            if !again.is_empty() {
+                sh.sync_status += if r.without_job_scope.is_empty() { " · log in again for skills & PI" } else { " · log in again for research, skills & PI" };
                 sh.sync_detail = format!(
-                    "To track research and other industry jobs, log these characters in again \
+                    "To read skills, Planetary Interaction and research jobs, log these characters in again \
                      (Characters › Log in with EVE): {}",
-                    r.without_job_scope.join(", ")
+                    again.join(", ")
                 );
             }
         } else {

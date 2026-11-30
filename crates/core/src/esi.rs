@@ -20,7 +20,12 @@ pub const CLIENT_ID: &str = "397ffb1171354fa6a686dd5c37603d5d";
 pub const CALLBACK_PORT: u16 = 51791;
 pub const REDIRECT_URI: &str = "http://localhost:51791/callback";
 pub const SCOPE_JOBS: &str = "esi-industry.read_character_jobs.v1";
-pub const SCOPES: &str = "esi-characters.read_blueprints.v1 esi-industry.read_character_jobs.v1";
+/// Character skills, shared by every tool (e.g. PI command centers, later job times and yields).
+pub const SCOPE_SKILLS: &str = "esi-skills.read_skills.v1";
+/// Planetary Interaction colonies (the PI tool's Colonies view). Asked for together with skills,
+/// so characters only log in again once.
+pub const SCOPE_PLANETS: &str = "esi-planets.manage_planets.v1";
+pub const SCOPES: &str = "esi-characters.read_blueprints.v1 esi-industry.read_character_jobs.v1 esi-skills.read_skills.v1 esi-planets.manage_planets.v1";
 const AUTHORIZE_URL: &str = "https://login.eveonline.com/v2/oauth/authorize/";
 const TOKEN_URL: &str = "https://login.eveonline.com/v2/oauth/token";
 const ESI_BASE: &str = "https://esi.evetech.net";
@@ -646,6 +651,60 @@ pub struct SyncResult {
     pub in_jobs_unlisted: Vec<u32>,
     /// Characters whose login predates job tracking (need to log in again for it).
     pub without_job_scope: Vec<String>,
+    /// Skills of every character that synced, by character ID.
+    pub skills: HashMap<u64, CharSkills>,
+    /// Characters whose login predates skills and PI (need to log in again for them).
+    pub without_new_scopes: Vec<String>,
+}
+
+/// One character's skills: the level usable right now for each skill they have (an Alpha clone's
+/// active level can be lower than what's trained), plus total skill points.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharSkills {
+    pub levels: std::collections::BTreeMap<u32, u8>,
+    #[serde(default)]
+    pub total_sp: u64,
+}
+
+#[derive(Deserialize)]
+struct EsiSkills {
+    #[serde(default)]
+    skills: Vec<EsiSkill>,
+    #[serde(default)]
+    total_sp: u64,
+}
+#[derive(Deserialize)]
+struct EsiSkill {
+    skill_id: u32,
+    active_skill_level: u8,
+}
+
+fn parse_skills(text: &str) -> Result<CharSkills, String> {
+    let s: EsiSkills = serde_json::from_str(text).map_err(|e| format!("Unexpected skill data from ESI: {e}"))?;
+    Ok(CharSkills { levels: s.skills.into_iter().map(|k| (k.skill_id, k.active_skill_level.min(5))).collect(), total_sp: s.total_sp })
+}
+
+fn fetch_skills(character_id: u64, access_token: &str) -> Result<CharSkills, EsiError> {
+    let url = format!("{ESI_BASE}/characters/{character_id}/skills");
+    let bearer = format!("Bearer {access_token}");
+    let mut resp = net::esi_get(&url, &esi_headers(&bearer))?;
+    let text = resp.body_mut().read_to_string().map_err(|e| EsiError::Other(net::describe(&e, "EVE's API")))?;
+    parse_skills(&text).map_err(EsiError::Other)
+}
+
+pub fn skills_path(dir: &Path) -> PathBuf {
+    dir.join("skills.json")
+}
+
+/// Skills from the last sync (a cache: a sync rebuilds it, so no set-aside needed).
+pub fn load_skills(path: &Path) -> HashMap<u64, CharSkills> {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_skills(path: &Path, skills: &HashMap<u64, CharSkills>) {
+    if let Ok(json) = serde_json::to_vec(skills) {
+        let _ = atomic_write(path, &json);
+    }
 }
 
 pub struct Sync {
@@ -700,7 +759,33 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                                 out.without_job_scope.push(acc.name.clone());
                                 Some(Vec::new())
                             };
-                            if let Some(jobs) = jobs {
+                            // Skills (and the PI permission, asked for at the same login).
+                            let has = |scope: &str| scopes.iter().any(|s| s == scope);
+                            let mut needs_login = !has(SCOPE_SKILLS) || !has(SCOPE_PLANETS);
+                            let skills_ok = jobs.is_some()
+                                && (!has(SCOPE_SKILLS)
+                                    || match fetch_skills(acc.character_id, &t.access_token) {
+                                        Ok(s) => {
+                                            out.skills.insert(acc.character_id, s);
+                                            true
+                                        }
+                                        Err(EsiError::Status(403)) => {
+                                            needs_login = true;
+                                            true
+                                        }
+                                        Err(EsiError::Busy(secs)) => {
+                                            busy = Some(secs);
+                                            false
+                                        }
+                                        Err(e) => {
+                                            out.errors.push(format!("{}: skills: {e}", acc.name));
+                                            false
+                                        }
+                                    });
+                            if needs_login {
+                                out.without_new_scopes.push(acc.name.clone());
+                            }
+                            if let Some(jobs) = jobs.filter(|_| skills_ok) {
                                 summarise(&acc.name, &bps, &mut out.owned, &mut out.details);
                                 summarise_copies(&acc.name, &bps, &mut out.copies);
                                 // research/copy jobs whose blueprint isn't in the list
@@ -866,6 +951,17 @@ mod tests {
         assert_eq!(job(Activity::MeResearch, 2, 7).to_level(), Some(9), "ME: 1% per run");
         assert_eq!(job(Activity::TeResearch, 5, 4).to_level(), Some(14), "TE: 2% per run");
         assert_eq!(job(Activity::TeResearch, 5, 16).to_level(), Some(20), "TE caps at 20%");
+    }
+
+    #[test]
+    fn reads_skills() {
+        let s = parse_skills(r#"{"skills":[{"skill_id":2505,"active_skill_level":4,"trained_skill_level":5,"skillpoints_in_skill":181020},
+            {"skill_id":2495,"active_skill_level":5,"trained_skill_level":5,"skillpoints_in_skill":256000}],"total_sp":5000000}"#)
+            .unwrap();
+        assert_eq!(s.levels.get(&2505), Some(&4), "the active level counts (Alpha clones), not the trained one");
+        assert_eq!(s.levels.get(&2495), Some(&5));
+        assert_eq!(s.total_sp, 5_000_000);
+        assert!(parse_skills("{\"skills\":\"nope\"}").is_err());
     }
 
     #[test]

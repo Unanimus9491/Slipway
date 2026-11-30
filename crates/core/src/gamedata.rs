@@ -408,10 +408,27 @@ fn one() -> u32 {
     1
 }
 
-/// What a game data build produces: the blueprint list (`bpos.json`) and recipes (`recipes.json`).
+/// What a game data build produces: the blueprint list (`bpos.json`), recipes (`recipes.json`)
+/// and every skill's name and ID (`skill_types.json`).
 pub struct Dataset {
     pub entries: Vec<Entry>,
     pub recipes: Recipes,
+    pub skills: Vec<SkillType>,
+}
+
+/// A skill from the game data, so tools look skills up by name instead of hard-coding IDs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkillType {
+    pub id: u32,
+    pub name: String,
+}
+
+pub const SKILL_TYPES_FILE: &str = "skill_types.json";
+
+/// Skill names and IDs from the last game data build (empty until game data is updated by a
+/// version that saves them).
+pub fn load_skill_types(dir: &Path) -> Vec<SkillType> {
+    fs::read_to_string(dir.join(SKILL_TYPES_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 fn for_each_line<R: Read>(reader: R, mut f: impl FnMut(&str)) -> std::io::Result<()> {
@@ -491,6 +508,18 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
     })
     .map_err(io)?;
 
+    // every published skill (category "Skill"), for character skill lookups by name
+    let mut skills: Vec<SkillType> = types
+        .iter()
+        .filter(|(_, t)| t.published)
+        .filter(|(_, t)| {
+            let cat = t.group_id.and_then(|g| groups.get(&g)).and_then(|(_, c)| *c).and_then(|c| categories.get(&c));
+            cat.is_some_and(|c| c == "Skill")
+        })
+        .map(|(&id, t)| SkillType { id, name: t.name.clone() })
+        .collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+
     report(p, "Reading blueprints…", 3, 5);
     let mut out = Vec::new();
     let mut recipes: Vec<Recipe> = Vec::new();
@@ -563,7 +592,7 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
     report(p, "Done", 5, 5);
     out.sort_by_key(|e| e.name.to_lowercase());
     recipes.sort_by_key(|r| r.blueprint_id);
-    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items) })
+    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items), skills })
 }
 
 pub fn download_sde(dest: &Path, p: &Progress) -> Result<(), String> {
@@ -771,17 +800,21 @@ mod build_tests {
         let files = [
             ("sde/categories.jsonl", r#"{"_key":6,"name":{"en":"Ship"},"published":true}
 {"_key":32,"name":{"en":"Subsystem"},"published":true}
-{"_key":4,"name":{"en":"Material"},"published":true}"#),
+{"_key":4,"name":{"en":"Material"},"published":true}
+{"_key":16,"name":{"en":"Skill"},"published":true}"#),
             ("sde/groups.jsonl", r#"{"_key":25,"name":{"en":"Frigate"},"categoryID":6,"published":true}
 {"_key":954,"name":{"en":"Defensive Subsystem"},"categoryID":32,"published":true}
-{"_key":429,"name":{"en":"Composite"},"categoryID":4,"published":true}"#),
+{"_key":429,"name":{"en":"Composite"},"categoryID":4,"published":true}
+{"_key":1241,"name":{"en":"Planet Management"},"categoryID":16,"published":true}"#),
             ("sde/types.jsonl", r#"{"_key":587,"name":{"en":"Rifter","de":"Rifter"},"groupID":25,"published":true,"metaGroupID":1,"portionSize":1,"marketGroupID":64}
 {"_key":691,"name":{"en":"Rifter Blueprint"},"groupID":105,"published":true,"portionSize":1,"marketGroupID":2}
 {"_key":100,"name":{"en":"Loki Defensive"},"groupID":954,"published":true,"metaGroupID":14,"portionSize":1}
 {"_key":101,"name":{"en":"Loki Defensive Blueprint"},"groupID":105,"published":true,"portionSize":1}
 {"_key":200,"name":{"en":"Carbon Fiber"},"groupID":429,"published":true,"portionSize":1}
 {"_key":201,"name":{"en":"Carbon Fiber Reaction Formula"},"groupID":1888,"published":true,"portionSize":1,"marketGroupID":3}
-{"_key":301,"name":{"en":"Hidden Blueprint"},"groupID":105,"published":false,"portionSize":1}"#),
+{"_key":301,"name":{"en":"Hidden Blueprint"},"groupID":105,"published":false,"portionSize":1}
+{"_key":2505,"name":{"en":"Command Center Upgrades"},"groupID":1241,"published":true}
+{"_key":2506,"name":{"en":"Unpublished Skill"},"groupID":1241,"published":false}"#),
             ("sde/blueprints.jsonl", r#"{"_key":691,"maxProductionLimit":10,"activities":{"manufacturing":{"time":1,"products":[{"typeID":587,"quantity":1}],"materials":[{"typeID":34,"quantity":10}]},"research_material":{"time":1},"research_time":{"time":1},"copying":{"time":1}}}
 {"_key":101,"maxProductionLimit":1,"activities":{"manufacturing":{"time":1,"products":[{"typeID":100,"quantity":1}]}}}
 {"_key":201,"maxProductionLimit":1,"activities":{"reaction":{"time":1,"products":[{"typeID":200,"quantity":200}],"materials":[],"skills":[]}}}
@@ -794,6 +827,7 @@ mod build_tests {
         z.finish().unwrap();
         let p: Progress = Default::default();
         let data = build_dataset(&path, &p).unwrap();
+        assert_eq!(data.skills, [SkillType { id: 2505, name: "Command Center Upgrades".into() }], "published skills only");
         let out = data.entries;
         let names: Vec<_> = out.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Carbon Fiber Reaction Formula", "Loki Defensive Blueprint", "Rifter Blueprint"]);

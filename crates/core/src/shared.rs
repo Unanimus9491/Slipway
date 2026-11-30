@@ -101,6 +101,10 @@ pub struct Shared {
     /// Blueprint copies from the last sync, by blueprint type.
     pub copies: Arc<HashMap<u32, Vec<SyncedCopy>>>,
     pub jobs: Arc<Vec<Job>>,
+    /// Every character's skills from the last sync, by character ID (see `skill_level`).
+    pub skills: Arc<HashMap<u64, esi::CharSkills>>,
+    /// Skill names and IDs from the game data, so tools ask for skills by name.
+    pub skill_types: Arc<Vec<gamedata::SkillType>>,
     /// Bumped whenever `entries`, `recipes`, `accounts`, `details` or `jobs` change, so tools know to refresh.
     pub rev: u64,
     pub settings: Settings,
@@ -133,6 +137,8 @@ impl Shared {
             collection: Arc::new(CollectionView::default()),
             plans: Arc::new(PlansView::default()),
             jobs: Arc::new(esi::load_jobs(&esi::jobs_path(&dir))),
+            skills: Arc::new(esi::load_skills(&esi::skills_path(&dir))),
+            skill_types: Arc::new(gamedata::load_skill_types(&dir)),
             rev: 1,
             settings: Settings::load(&dir),
             dir,
@@ -152,6 +158,22 @@ impl Shared {
 
     pub fn bump(&mut self) {
         self.rev += 1;
+    }
+
+    /// A skill's ID from its name ("Command Center Upgrades"), from the game data.
+    pub fn skill_id(&self, name: &str) -> Option<u32> {
+        skill_id_in(&self.skill_types, name)
+    }
+
+    /// The level `character_id` can use right now in the named skill: `Some(0)` if they don't have
+    /// it, `None` if their skills haven't synced yet or the game data doesn't know the skill.
+    pub fn skill_level(&self, character_id: u64, name: &str) -> Option<u8> {
+        level_in(&self.skills, &self.skill_types, character_id, name)
+    }
+
+    /// Whether a character's skills have synced (they may need to log in again first).
+    pub fn has_skills(&self, character_id: u64) -> bool {
+        self.skills.contains_key(&character_id)
     }
 
     pub fn start_login(&mut self) {
@@ -256,5 +278,75 @@ impl Shared {
                 });
             });
         ui.add_space(6.0);
+    }
+}
+
+fn skill_id_in(types: &[gamedata::SkillType], name: &str) -> Option<u32> {
+    types.iter().find(|t| t.name.eq_ignore_ascii_case(name.trim())).map(|t| t.id)
+}
+
+fn level_in(skills: &HashMap<u64, esi::CharSkills>, types: &[gamedata::SkillType], character_id: u64, name: &str) -> Option<u8> {
+    let id = skill_id_in(types, name)?;
+    Some(skills.get(&character_id)?.levels.get(&id).copied().unwrap_or(0))
+}
+
+/// Where a tool's skill levels come from: a character's synced skills, or set by hand for
+/// planning. Tools keep one of these and ask `SkillSource::level`; hand changes never alter the
+/// saved skills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SkillSource {
+    Character(u64),
+    Manual,
+}
+
+impl SkillSource {
+    /// The character's level for `name`, or `None` when set by hand or not known (use the tool's
+    /// own hand-set value then).
+    pub fn level(self, sh: &Shared, name: &str) -> Option<u8> {
+        match self {
+            SkillSource::Character(id) => sh.skill_level(id, name),
+            SkillSource::Manual => None,
+        }
+    }
+}
+
+/// The shared "Skills from" picker every tool uses: each character (marked when their skills
+/// haven't synced yet), then "Set by hand". Returns true when the choice changed.
+pub fn skills_from(ui: &mut Ui, id_salt: &str, sh: &Shared, source: &mut SkillSource) -> bool {
+    let label = |src: SkillSource| match src {
+        SkillSource::Manual => "Set by hand".to_string(),
+        SkillSource::Character(id) => {
+            let name = sh.accounts.iter().find(|a| a.character_id == id).map_or("Unknown character", |a| a.name.as_str());
+            if sh.has_skills(id) { name.to_string() } else { format!("{name} (log in again for skills)") }
+        }
+    };
+    let before = *source;
+    egui::ComboBox::from_id_salt(id_salt).selected_text(label(*source)).show_ui(ui, |ui| {
+        for a in sh.accounts.iter() {
+            let src = SkillSource::Character(a.character_id);
+            ui.selectable_value(source, src, label(src));
+        }
+        ui.selectable_value(source, SkillSource::Manual, label(SkillSource::Manual));
+    });
+    *source != before
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn looks_up_skills_by_name() {
+        let types = vec![
+            gamedata::SkillType { id: 2505, name: "Command Center Upgrades".into() },
+            gamedata::SkillType { id: 2495, name: "Interplanetary Consolidation".into() },
+        ];
+        let mut skills = HashMap::new();
+        skills.insert(7u64, esi::CharSkills { levels: [(2505, 4)].into_iter().collect(), total_sp: 0 });
+        assert_eq!(skill_id_in(&types, " command center upgrades "), Some(2505));
+        assert_eq!(level_in(&skills, &types, 7, "Command Center Upgrades"), Some(4));
+        assert_eq!(level_in(&skills, &types, 7, "Interplanetary Consolidation"), Some(0), "known skill, not trained");
+        assert_eq!(level_in(&skills, &types, 8, "Command Center Upgrades"), None, "character hasn't synced skills");
+        assert_eq!(level_in(&skills, &types, 7, "Not A Skill"), None, "game data doesn't know it");
     }
 }

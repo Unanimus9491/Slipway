@@ -9,6 +9,7 @@ release uses its version's section. Newest first; one `## <version>` heading per
 
 - No more endless spinners: logging in, syncing, checking for updates and downloading now give up after a sensible wait and tell you plainly, instead of hanging when a server doesn't answer.
 - Syncing plays nicely with EVE's API limits: short waits are handled for you, a brief ESI hiccup is retried once, and if EVE asks Tetherworks to slow down the sync stops and tells you when to try again.
+- Character skills: Tetherworks now reads each character's skills when it syncs, ready for tools that need them (starting with Planetary Interaction). It asks for two more permissions at the EVE login, skills and Planetary Interaction, so log your characters in again once.
 
 ## 0.7.1
 - The app file now renames itself from Slipway.exe to Tetherworks.exe the first time it starts. A one-off note on the hub reminds you to re-pin it or remake any shortcut.
