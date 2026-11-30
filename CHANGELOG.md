@@ -8,6 +8,7 @@ release uses its version's section. Newest first; one `## <version>` heading per
 - Search My blueprints by name or by group: try "ships", "mining", "frigate", or several words like "mining frigate".
 - Start a plan straight from any blueprint in My blueprints, with that exact original or copy already chosen. "In N plans" jumps to the plans that use it.
 - Hub link icons now show in Solus Gold, so every site's icon is easy to see. Untick the option in a link's Edit dialog to show the site's real colours.
+- Fixed: hub links now open in your browser. Clicking one did nothing before.
 
 ## 0.6.4
 - Copy list: one click copies the Industry Planner's shopping list, ready to paste into EVE's multibuy, Janice and similar tools.
