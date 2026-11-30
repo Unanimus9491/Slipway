@@ -1,0 +1,6 @@
+# The Rust version every build uses: Unan's PC, GitHub's checks and releases, so a new Rust
+# release can't change a build by surprise. Move it up deliberately, and change the version in
+# .github/workflows/build.yml to match.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
