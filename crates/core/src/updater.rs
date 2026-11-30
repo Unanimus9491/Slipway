@@ -232,6 +232,32 @@ fn permission_hint(e: std::io::Error, exe: &Path) -> String {
     }
 }
 
+/// If the running exe still has a pre-rename name (Slipway.exe, EVE-BPO-Tracker.exe), renames it
+/// to Tetherworks.exe in the same folder. Windows allows renaming a running program. Call once at
+/// start-up, after `clean_up_old`. Returns the old file name when it renamed, for a one-time notice.
+/// Does nothing off Windows, in screenshot runs, if Tetherworks.exe already exists there, or if the
+/// rename fails (e.g. a protected folder): the next update installs as Tetherworks.exe anyway.
+pub fn rename_legacy_exe() -> Option<String> {
+    if !cfg!(windows) || std::env::var_os("BPO_SCREENSHOT").is_some() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    rename_legacy(&exe)
+}
+
+/// Where a pre-rename exe should be renamed to: `None` if it already has the current name, or if
+/// a file with the current name is already in the folder (never overwrite it).
+fn rename_target(exe: &Path) -> Option<PathBuf> {
+    let target = target_for(exe);
+    (target != exe && !target.exists()).then_some(target)
+}
+
+fn rename_legacy(exe: &Path) -> Option<String> {
+    let target = rename_target(exe)?;
+    let old = exe.file_name()?.to_string_lossy().into_owned();
+    std::fs::rename(exe, &target).ok().map(|_| old)
+}
+
 /// Remove the copy left behind by the last update. Call at start-up.
 ///
 /// Right after an update the previous copy is still closing and Windows keeps its file locked,
@@ -362,5 +388,32 @@ mod tests {
         assert_eq!(target_for(Path::new("Slipway.exe")), Path::new("Tetherworks.exe"));
         let exe = Path::new(r"C:\Tools\Tetherworks.exe");
         assert_eq!(old_path(exe), Path::new(r"C:\Tools\Tetherworks.exe.old"));
+    }
+
+    #[test]
+    fn renames_legacy_exe_at_start() {
+        let dir = std::env::temp_dir().join(format!("tetherworks-test-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // already the current name: nothing to do
+        let current = dir.join("Tetherworks.exe");
+        assert_eq!(rename_target(&current), None);
+        // old names rename to Tetherworks.exe
+        for name in ["Slipway.exe", "EVE-BPO-Tracker.exe", "slipway.EXE"] {
+            let exe = dir.join(name);
+            std::fs::write(&exe, b"MZ app").unwrap();
+            assert_eq!(rename_legacy(&exe).as_deref(), Some(name));
+            assert!(!exe.exists(), "old name gone");
+            assert_eq!(std::fs::read(&current).unwrap(), b"MZ app");
+            std::fs::remove_file(&current).unwrap();
+        }
+        // never overwrites an existing Tetherworks.exe
+        let exe = dir.join("Slipway.exe");
+        std::fs::write(&exe, b"MZ old").unwrap();
+        std::fs::write(&current, b"MZ newer download").unwrap();
+        assert_eq!(rename_legacy(&exe), None);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ old", "left as it was");
+        assert_eq!(std::fs::read(&current).unwrap(), b"MZ newer download");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

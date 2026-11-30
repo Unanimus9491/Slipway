@@ -79,6 +79,9 @@ pub struct Updates {
     /// "Later" was clicked: hide the banner until the next check.
     pub hidden: bool,
     pub install: Option<updater::Shared>,
+    /// The exe renamed itself from this old name at start-up (e.g. "Slipway.exe"): show a one-time
+    /// notice on the hub until dismissed.
+    pub renamed_from: Option<String>,
 }
 
 pub struct Shared {
@@ -182,6 +185,32 @@ impl Shared {
     }
 
     /// The gold-edged strip that offers a new version. Drawn at the top of whatever screen is showing.
+    /// One-time notice after the exe renamed itself (`updater::rename_legacy_exe`).
+    pub fn rename_notice(&mut self, ui: &mut Ui) {
+        let Some(old) = self.updates.renamed_from.clone() else { return };
+        egui::Frame::new()
+            .fill(CHARCOAL)
+            .stroke(Stroke::new(1.0, pale_gold_a(140)))
+            .corner_radius(frame_radius(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{old} is now {}", updater::ASSET_NAME)).font(font_bold(13.5)).color(GOLD));
+                    ui.label(
+                        RichText::new("If you pinned it to the taskbar or made a shortcut, re-pin it or make a new one.")
+                            .color(MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Dismiss").clicked() {
+                            self.updates.renamed_from = None;
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
+
     pub fn update_banner(&mut self, ui: &mut Ui) {
         let Some(info) = self.updates.avail.clone() else { return };
         if self.updates.hidden && self.updates.install.is_none() {

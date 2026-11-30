@@ -46,6 +46,7 @@ pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], state: &mut H
     egui::CentralPanel::default_margins()
         .frame(egui::Frame::new().fill(GROUND).inner_margin(egui::Margin { left: 16, right: 16, top: 6, bottom: 0 }))
         .show(ui, |ui| {
+            sh.rename_notice(ui);
             sh.update_banner(ui);
             donate_note(ui);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

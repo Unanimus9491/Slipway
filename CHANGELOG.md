@@ -3,6 +3,9 @@
 What's new in each version of Tetherworks (called Slipway before 0.7.0). The app shows these under Help › What's new, and each GitHub
 release uses its version's section. Newest first; one `## <version>` heading per release.
 
+## 0.7.1
+- The app file now renames itself from Slipway.exe to Tetherworks.exe the first time it starts. A one-off note on the hub reminds you to re-pin it or remake any shortcut.
+
 ## 0.7.0
 - Slipway is now Tetherworks. Same app and tools, new name. Your blueprints, plans, characters and settings move over automatically on first run.
 - New downloads are Tetherworks.exe. If you update from inside the app, it keeps working as before and switches to the new file name at a later update, so you may need to update any shortcuts then.

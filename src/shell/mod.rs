@@ -85,6 +85,8 @@ impl TetherworksApp {
             .map(Screen::Tool)
             .unwrap_or(Screen::Hub);
         let mut sh = sh;
+        // A copy still called Slipway.exe (or EVE-BPO-Tracker.exe) renames itself to Tetherworks.exe.
+        sh.updates.renamed_from = updater::rename_legacy_exe();
         let hub = hub::HubState::new(&mut sh);
         let mut app = Self {
             hub,

@@ -132,8 +132,9 @@ From 0.4.0 on, the app checks GitHub for a newer release each time it starts. Wh
 a banner offers **Update and restart**: it downloads the new exe, swaps it in and reopens the app.
 You can also use **Help › Check for updates…**. The previous exe is set aside as `….exe.old` and
 deleted automatically once the new version has started, and nothing changes if the download fails.
-A copy still named `Slipway.exe` or `EVE-BPO-Tracker.exe` installs the update as `Tetherworks.exe` in the same folder, so
-re-pin it if you had the old name pinned to the taskbar or Start menu.
+A copy still named `Slipway.exe` or `EVE-BPO-Tracker.exe` renames itself to `Tetherworks.exe` when it starts
+(from 0.7.1; an update installs under the new name too), so re-pin it if you had the old name pinned to the
+taskbar or Start menu. It never overwrites a `Tetherworks.exe` that's already in the folder.
 
 This needs the repo's releases to be public. Keep the exe in a folder you own, like Documents or
 Desktop, rather than Program Files, so it's allowed to replace itself.
