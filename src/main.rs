@@ -3,7 +3,7 @@
 
 mod shell;
 
-use slipway_core::{gamedata as data, instance, theme, updater};
+use tetherworks_core::{gamedata as data, instance, theme, updater};
 use eframe::egui;
 use std::sync::Arc;
 
@@ -47,7 +47,7 @@ fn main() -> eframe::Result {
             if let Some(p) = primary {
                 p.listen(cc);
             }
-            Ok(Box::new(shell::SlipwayApp::new(cc.egui_ctx.clone())))
+            Ok(Box::new(shell::TetherworksApp::new(cc.egui_ctx.clone())))
         }),
     )
 }

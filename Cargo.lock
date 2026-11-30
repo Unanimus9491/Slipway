@@ -2824,59 +2824,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slipway"
-version = "0.6.6"
-dependencies = [
- "eframe",
- "image",
- "rfd",
- "serde",
- "serde_json",
- "slipway-collection",
- "slipway-core",
- "slipway-industry",
- "winresource",
-]
-
-[[package]]
-name = "slipway-collection"
-version = "0.6.6"
-dependencies = [
- "eframe",
- "rfd",
- "serde",
- "serde_json",
- "slipway-core",
-]
-
-[[package]]
-name = "slipway-core"
-version = "0.6.6"
-dependencies = [
- "base64",
- "eframe",
- "getrandom 0.4.3",
- "image",
- "raw-window-handle",
- "serde",
- "serde_json",
- "sha2",
- "ureq",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
-name = "slipway-industry"
-version = "0.6.6"
-dependencies = [
- "eframe",
- "serde",
- "serde_json",
- "slipway-core",
-]
-
-[[package]]
 name = "slotmap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3025,6 +2972,59 @@ dependencies = [
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tetherworks"
+version = "0.7.0"
+dependencies = [
+ "eframe",
+ "image",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tetherworks-collection",
+ "tetherworks-core",
+ "tetherworks-industry",
+ "winresource",
+]
+
+[[package]]
+name = "tetherworks-collection"
+version = "0.7.0"
+dependencies = [
+ "eframe",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tetherworks-core",
+]
+
+[[package]]
+name = "tetherworks-core"
+version = "0.7.0"
+dependencies = [
+ "base64",
+ "eframe",
+ "getrandom 0.4.3",
+ "image",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "tetherworks-industry"
+version = "0.7.0"
+dependencies = [
+ "eframe",
+ "serde",
+ "serde_json",
+ "tetherworks-core",
 ]
 
 [[package]]

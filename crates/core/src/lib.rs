@@ -1,4 +1,4 @@
-//! Shared by the Slipway app and every tool: game data, EVE characters, settings, theme,
+//! Shared by the Tetherworks app and every tool: game data, EVE characters, settings, theme,
 //! updates, shared widgets, and the [`tool::Tool`] interface.
 
 pub mod changelog;

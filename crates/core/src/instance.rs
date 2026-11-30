@@ -1,11 +1,11 @@
-//! Keeps Slipway to one running copy.
+//! Keeps Tetherworks to one running copy.
 //!
 //! The first copy claims a localhost port and listens on it. Launching the app again finds
 //! the port taken, asks the running copy to bring its window to the front, then exits before
 //! opening a window of its own.
 //!
 //! Handshake (all on 127.0.0.1):
-//!   running copy → "slipway <pid>\n"
+//!   running copy → "tetherworks <pid>\n"
 //!   new launch   → "show\n"
 //! The pid lets the new launch, which Windows treats as the app the user just opened, pass its
 //! permission to take focus to the running copy. Without that, Windows usually only flashes
@@ -21,7 +21,7 @@ pub const INSTANCE_PORT: u16 = 51792;
 /// Passed by the updater to the freshly installed exe.
 pub const AFTER_UPDATE_ARG: &str = "--after-update";
 
-const GREETING: &str = "slipway";
+const GREETING: &str = "tetherworks";
 const SHOW: &str = "show";
 
 pub enum Claim {
@@ -69,7 +69,7 @@ fn hand_off() -> std::io::Result<()> {
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     let pid = parse_greeting(&line)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not Slipway on the instance port"))?;
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not Tetherworks on the instance port"))?;
     allow_focus(pid);
     stream.write_all(format!("{SHOW}\n").as_bytes())?;
     stream.flush()
@@ -172,10 +172,10 @@ mod tests {
 
     #[test]
     fn greeting_parses() {
-        assert_eq!(parse_greeting("slipway 1234\n"), Some(1234));
-        assert_eq!(parse_greeting("slipway 1234"), Some(1234));
+        assert_eq!(parse_greeting("tetherworks 1234\n"), Some(1234));
+        assert_eq!(parse_greeting("tetherworks 1234"), Some(1234));
         assert_eq!(parse_greeting("HTTP/1.1 400 Bad Request\r\n"), None);
-        assert_eq!(parse_greeting("slipway\n"), None);
+        assert_eq!(parse_greeting("tetherworks\n"), None);
         assert_eq!(parse_greeting(""), None);
     }
 

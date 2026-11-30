@@ -3,15 +3,15 @@
 
 mod hub;
 
-use slipway_core::{changelog, esi};
-use slipway_core::gamedata::{self as data, Progress};
-use slipway_core::shared::{Request, Shared};
-use slipway_core::theme::*;
-use slipway_core::updater;
-use slipway_core::widgets::*;
-use slipway_collection::CollectionTool;
-use slipway_industry::IndustryTool;
-use slipway_core::tool::Tool;
+use tetherworks_core::{changelog, esi};
+use tetherworks_core::gamedata::{self as data, Progress};
+use tetherworks_core::shared::{Request, Shared};
+use tetherworks_core::theme::*;
+use tetherworks_core::updater;
+use tetherworks_core::widgets::*;
+use tetherworks_collection::CollectionTool;
+use tetherworks_industry::IndustryTool;
+use tetherworks_core::tool::Tool;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ struct TestHook {
     done: Arc<std::sync::atomic::AtomicBool>,
 }
 
-pub struct SlipwayApp {
+pub struct TetherworksApp {
     sh: Shared,
     tools: Vec<Box<dyn Tool>>,
     screen: Screen,
@@ -54,7 +54,7 @@ pub struct SlipwayApp {
     hub: hub::HubState,
 }
 
-impl SlipwayApp {
+impl TetherworksApp {
     pub fn new(ctx: egui::Context) -> Self {
         let sh = Shared::new(ctx.clone());
         set_animations(sh.settings.get("animations").unwrap_or(true));
@@ -81,7 +81,7 @@ impl SlipwayApp {
         // Open the tool used last time, or the hub if that's where you were ("hub", or nothing yet).
         let last: Option<String> = sh.settings.get("last_tool");
         let mut screen = last
-            .and_then(|id| tools.iter().position(|t| t.id() == id && slipway_core::tool::usable(t.as_ref(), &sh)))
+            .and_then(|id| tools.iter().position(|t| t.id() == id && tetherworks_core::tool::usable(t.as_ref(), &sh)))
             .map(Screen::Tool)
             .unwrap_or(Screen::Hub);
         let mut sh = sh;
@@ -133,7 +133,7 @@ impl SlipwayApp {
     /// Opens tool `i`, unless it's still being built and the developer isn't logged in. Returns
     /// whether it opened.
     fn open_tool(&mut self, i: usize) -> bool {
-        if !slipway_core::tool::usable(self.tools[i].as_ref(), &self.sh) {
+        if !tetherworks_core::tool::usable(self.tools[i].as_ref(), &self.sh) {
             return false;
         }
         self.screen = Screen::Tool(i);
@@ -444,7 +444,7 @@ impl SlipwayApp {
                     "Your browser should have opened EVE's login page. Pick a character and approve access \
                      to its blueprints, then come back here.",
                 );
-                ui.label(RichText::new("Slipway only asks to read blueprints. It can't see or change anything else.").color(MUTED));
+                ui.label(RichText::new("Tetherworks only asks to read blueprints. It can't see or change anything else.").color(MUTED));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -495,7 +495,7 @@ impl SlipwayApp {
                     ui.label(RichText::new("Game data needed").font(font_bold(17.0)));
                     ui.add_space(6.0);
                     ui.label(
-                        "Slipway needs the list of blueprints from EVE's official Static Data Export.\n\n\
+                        "Tetherworks needs the list of blueprints from EVE's official Static Data Export.\n\n\
                          Download it now? It's a one-off download of roughly 100 MB; only the blueprint list is kept.",
                     );
                     ui.add_space(10.0);
@@ -721,7 +721,7 @@ impl SlipwayApp {
     }
 }
 
-impl eframe::App for SlipwayApp {
+impl eframe::App for TetherworksApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         for t in &mut self.tools {

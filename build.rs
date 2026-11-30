@@ -5,8 +5,8 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        res.set("ProductName", "Slipway");
-        res.set("FileDescription", "Slipway: Industry & Blueprint Suite");
+        res.set("ProductName", "Tetherworks");
+        res.set("FileDescription", "Tetherworks: Industry & Blueprint Suite");
         res.set("CompanyName", "Unanimus");
         if let Err(e) = res.compile() {
             // Don't fail the build over an icon.

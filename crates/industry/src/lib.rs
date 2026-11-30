@@ -9,15 +9,15 @@ use crate::canvas::JobInfo;
 use crate::canvas::{Action, View};
 use crate::plan::{BpChoice, BpKind, BpOption, Owned, Ownership, Plan, Shopping};
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
-use slipway_core::esi;
-use slipway_core::gamedata::Entry;
-use slipway_core::icons::Icons;
-use slipway_core::motifs::Motif;
-use slipway_core::settings::Settings;
-use slipway_core::shared::{Request, Shared};
-use slipway_core::theme::*;
-use slipway_core::tool::{Icon, Summary, Tone, Tool};
-use slipway_core::widgets::*;
+use tetherworks_core::esi;
+use tetherworks_core::gamedata::Entry;
+use tetherworks_core::icons::Icons;
+use tetherworks_core::motifs::Motif;
+use tetherworks_core::settings::Settings;
+use tetherworks_core::shared::{Request, Shared};
+use tetherworks_core::theme::*;
+use tetherworks_core::tool::{Icon, Summary, Tone, Tool};
+use tetherworks_core::widgets::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -112,12 +112,12 @@ fn mine_key(sh: &Shared) -> MineKey {
 }
 
 /// The automatic plan name, "Product × qty".
-fn auto_name(plan: &Plan, recipes: &slipway_core::recipes::Recipes) -> String {
+fn auto_name(plan: &Plan, recipes: &tetherworks_core::recipes::Recipes) -> String {
     format!("{} × {}", recipes.name(plan.product_id), thousands(plan.qty))
 }
 
 /// The plan still has its automatic name (so it should follow the product and quantity).
-fn has_auto_name(o: &Open, recipes: &slipway_core::recipes::Recipes) -> bool {
+fn has_auto_name(o: &Open, recipes: &tetherworks_core::recipes::Recipes) -> bool {
     o.auto_name || o.plan.name == auto_name(&o.plan, recipes)
 }
 
@@ -228,7 +228,7 @@ impl IndustryTool {
     fn save_plans(&self) {
         self.plans_dirty.set(true);
         if let Ok(json) = serde_json::to_vec_pretty(&self.plans) {
-            let _ = slipway_core::gamedata::atomic_write(&self.dir.join(PLANS_FILE), &json);
+            let _ = tetherworks_core::gamedata::atomic_write(&self.dir.join(PLANS_FILE), &json);
         }
     }
 
@@ -557,7 +557,7 @@ impl IndustryTool {
                         let t = if animations() && !sh.test { ui.input(|i| i.time) as f32 } else { 0.0 };
                         // Just left of the Start a plan button (13 px margin, 96 px wide); Unan picked radius 44, centre 6 px inside the button's edge.
                         let centre = pos2(rr.right() - 13.0 - 96.0 + 6.0, rr.center().y);
-                        slipway_core::motifs::paint_motif_at(&clip, rr, centre, 44.0, (0.0, 0.0), job_motif(j.activity), t);
+                        tetherworks_core::motifs::paint_motif_at(&clip, rr, centre, 44.0, (0.0, 0.0), job_motif(j.activity), t);
                         animating |= animations() && !sh.test;
                     }
                     let cy = rr.center().y;
@@ -927,7 +927,7 @@ impl IndustryTool {
         };
         let is_root = node.path == graph.nodes[0].node.path;
         let name = sh.recipes.name(node.product).to_string();
-        let reaction = node.recipe.activity == slipway_core::recipes::Activity::Reaction;
+        let reaction = node.recipe.activity == tetherworks_core::recipes::Activity::Reaction;
         let screen = ui.ctx().content_rect();
         let mut pos = pos2(at.right() + 10.0, at.top());
         if pos.x + 330.0 > screen.right() {

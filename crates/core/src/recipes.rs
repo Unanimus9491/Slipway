@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(r.name(587), "Rifter");
         assert_eq!(r.name(1), "Unknown item");
 
-        let dir = std::env::temp_dir().join(format!("slipway-recipes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tetherworks-recipes-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         r.save(&dir.join("recipes.json")).unwrap();
         let back = Recipes::load(&dir.join("recipes.json")).unwrap();

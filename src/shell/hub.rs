@@ -2,12 +2,12 @@
 //! EVE characters every tool shares.
 
 use serde::{Deserialize, Serialize};
-use slipway_core::gamedata as data;
-use slipway_core::icons::{Icons, origin};
-use slipway_core::shared::Shared;
-use slipway_core::theme::*;
-use slipway_core::widgets::*;
-use slipway_core::tool::{Icon, Summary, Tone, Tool, dev_only, usable};
+use tetherworks_core::gamedata as data;
+use tetherworks_core::icons::{Icons, origin};
+use tetherworks_core::shared::Shared;
+use tetherworks_core::theme::*;
+use tetherworks_core::widgets::*;
+use tetherworks_core::tool::{Icon, Summary, Tone, Tool, dev_only, usable};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, Vec2, pos2, vec2};
 
 /// Tools that aren't built yet, shown on the hub as "Coming soon".
@@ -71,7 +71,7 @@ fn donate_note(ui: &mut Ui) {
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {
                 let f = font(11.5);
-                let parts = [("If you find Slipway helpful, consider donating ISK to ", MUTED), ("Unanimus", GOLD_PALE), (" in game. o7", MUTED)];
+                let parts = [("If you find Tetherworks helpful, consider donating ISK to ", MUTED), ("Unanimus", GOLD_PALE), (" in game. o7", MUTED)];
                 let w: f32 = parts.iter().map(|(t, c)| ui.painter().layout_no_wrap(t.to_string(), f.clone(), *c).size().x).sum();
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                 ui.spacing_mut().item_spacing.x = 0.0;

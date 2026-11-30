@@ -1,18 +1,18 @@
 //! Blueprint Collection: tabs, filters, a virtualised card grid with group headers, and a
-//! detail panel. The first tool on Slipway's hub, as its own crate (depends only on `slipway-core`).
+//! detail panel. The first tool on Tetherworks's hub, as its own crate (depends only on `tetherworks-core`).
 
 pub mod store;
 
-use slipway_core::motifs::{Motif, paint_motif, paint_sweep};
+use tetherworks_core::motifs::{Motif, paint_motif, paint_sweep};
 use self::store::{Collection, Edit, State};
-use slipway_core::tool::{Icon, Summary, Tone, Tool};
-use slipway_core::esi::{self, Account, SyncResult, SyncedOriginal};
-use slipway_core::gamedata::{self as data, Entry, ME_MAX, TABS, TE_MAX};
-use slipway_core::icons::Icons;
-use slipway_core::settings::Settings;
-use slipway_core::shared::{CollectionView, PlanRef, Request, Shared};
-use slipway_core::theme::*;
-use slipway_core::widgets::*;
+use tetherworks_core::tool::{Icon, Summary, Tone, Tool};
+use tetherworks_core::esi::{self, Account, SyncResult, SyncedOriginal};
+use tetherworks_core::gamedata::{self as data, Entry, ME_MAX, TABS, TE_MAX};
+use tetherworks_core::icons::Icons;
+use tetherworks_core::settings::Settings;
+use tetherworks_core::shared::{CollectionView, PlanRef, Request, Shared};
+use tetherworks_core::theme::*;
+use tetherworks_core::widgets::*;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
@@ -1679,7 +1679,7 @@ mod tests {
 
     #[test]
     fn hub_stats_follow_the_fixed_rules() {
-        let dir = std::env::temp_dir().join(format!("slipway-hub-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tetherworks-hub-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::remove_file(dir.join("c.json"));
         let mut c = Collection::load(dir.join("c.json"));
@@ -1700,7 +1700,7 @@ mod tests {
 
     #[test]
     fn shares_favourites_and_originals() {
-        let dir = std::env::temp_dir().join(format!("slipway-view-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tetherworks-view-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::remove_file(dir.join("c.json"));
         let mut c = Collection::load(dir.join("c.json"));

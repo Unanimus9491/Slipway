@@ -1,36 +1,36 @@
-# Slipway: Industry & Blueprint Suite
+# Tetherworks: Industry & Blueprint Suite
 
 Industry and blueprint tools for EVE Online, starting with an AlecaFrame-style card grid for collecting
-every Blueprint Original (BPO). Formerly *EVE BPO Tracker*.
+every Blueprint Original (BPO). Formerly *Slipway* and, before that, *EVE BPO Tracker*.
 It's a single Windows `.exe` written in Rust, and it doesn't need anything else installed.
 
 ## Getting the exe
-Download `Slipway.exe` from the latest [GitHub Release](https://github.com/Unanimus9491/Slipway/releases/latest).
+Download `Tetherworks.exe` from the latest [GitHub Release](https://github.com/Unanimus9491/Tetherworks/releases/latest).
 
 GitHub Actions only builds when a version tag is pushed, or when you start it by hand:
 
 - **Release:** push a version tag (`git tag v0.5.5`, then `git push origin v0.5.5`). The exe is built,
   tested and attached to a GitHub Release, where the in-app updater finds it.
 - **Test build without releasing:** open the repo's **Actions** tab, pick **Build Windows exe** and click
-  **Run workflow**. When it finishes, download the **Slipway** artifact (a zip containing `Slipway.exe`).
+  **Run workflow**. When it finishes, download the **Tetherworks** artifact (a zip containing `Tetherworks.exe`).
 
 Pushing to `main` doesn't trigger a build, so test locally first (see below).
 
 ### Building it yourself
 Install Rust from https://rustup.rs, then run `cargo build --release` in this folder.
-The exe ends up at `target/release/slipway.exe`.
+The exe ends up at `target/release/tetherworks.exe`.
 
 ## First run
 Click **Download**. The app fetches EVE's official Static Data Export (about 100 MB, one-off)
 and keeps only the blueprint list. Repeat via *File › Download / update game data* after big patches.
 
 ## The hub
-Slipway is a set of tools behind a home screen. The hub shows a tile per tool: **Blueprint Collection**
+Tetherworks is a set of tools behind a home screen. The hub shows a tile per tool: **Blueprint Collection**
 (with your owned / fully researched dial and running jobs), **Industry Planner** (your saved plans) and,
 coming later, **Planetary Interaction** and **Fleet Planner**. Below the tiles are your EVE characters, which every tool
 shares. Click a tile to open the tool.
 
-Slipway reopens the tool you used last. To get back to the hub, click **⌂ Slipway** at the top left,
+Tetherworks reopens the tool you used last. To get back to the hub, click **⌂ Tetherworks** at the top left,
 press **Ctrl+H**, use **File › Home**, or press the mouse back button (inside an open group it leaves the
 group first). Each tool has its own menu after *File*, *Characters* and *Help*, e.g. **Blueprint Collection ›
 Export collection to CSV…**.
@@ -132,7 +132,7 @@ From 0.4.0 on, the app checks GitHub for a newer release each time it starts. Wh
 a banner offers **Update and restart**: it downloads the new exe, swaps it in and reopens the app.
 You can also use **Help › Check for updates…**. The previous exe is set aside as `….exe.old` and
 deleted automatically once the new version has started, and nothing changes if the download fails.
-A copy still named `EVE-BPO-Tracker.exe` installs the update as `Slipway.exe` in the same folder, so
+A copy still named `Slipway.exe` or `EVE-BPO-Tracker.exe` installs the update as `Tetherworks.exe` in the same folder, so
 re-pin it if you had the old name pinned to the taskbar or Start menu.
 
 This needs the repo's releases to be public. Keep the exe in a folder you own, like Documents or
@@ -144,13 +144,13 @@ uses its version's section too, so the banner's **What's new** shows the same te
 needs a `## <version>` section there (a test checks it).
 
 ## Your data
-Saved automatically in `%APPDATA%\Slipway\`: `collection.json` (your progress), `bpos.json`
+Saved automatically in `%APPDATA%\Tetherworks\`: `collection.json` (your progress), `bpos.json`
 (blueprint list), `recipes.json` (what every blueprint uses and makes, for planning), `plans.json`
 (your Industry Planner plans), `settings.json`
 (the tool you used last, expanded groups, the Click group setting, the card style and the planner's view), `accounts.json`,
 `sync_details.json`, `sync_copies.json` and `jobs.json` (EVE logins, synced originals and copies, and industry
 jobs) and `icons\` (image cache from images.evetech.net). If you used the app before the rename, the old
-`%APPDATA%\EVE BPO Tracker\` folder is moved here on first run, so existing progress carries over
+`%APPDATA%\Slipway\` or `%APPDATA%\EVE BPO Tracker\` folder is moved here on first run, so existing progress carries over
 (including from the earlier Python version).
 Use *Blueprint Collection › Back up collection* occasionally. *Export collection to CSV* gives you a spreadsheet.
 
@@ -161,13 +161,13 @@ Use *Blueprint Collection › Back up collection* occasionally. *Export collecti
 - The UI font is Inter, under the SIL Open Font License (`assets/fonts/OFL.txt`).
 
 ## Project layout
-Slipway is a Cargo workspace. Each tool is its own crate and depends only on `slipway-core`, never on
-another tool; the app at the root hosts them. `cargo build --release` still builds one `slipway.exe`,
+Tetherworks is a Cargo workspace. Each tool is its own crate and depends only on `tetherworks-core`, never on
+another tool; the app at the root hosts them. `cargo build --release` still builds one `tetherworks.exe`,
 and plain `cargo test` runs every crate's tests.
 
-- `src/` (the app, package `slipway`): `main.rs`, and `shell/` for the window around the tools: menus,
+- `src/` (the app, package `tetherworks`): `main.rs`, and `shell/` for the window around the tools: menus,
   shared dialogs, EVE sync, updates, and `hub.rs`, the hub screen (tool tiles and characters)
-- `crates/core/` (`slipway-core`): shared by every tool
+- `crates/core/` (`tetherworks-core`): shared by every tool
   - `tool.rs`: the `Tool` interface a tool implements so the shell can host it
   - `gamedata.rs`: blueprint list builder (from the SDE), app constants, data folder
   - `esi.rs`: EVE login (SSO with PKCE) and blueprint sync
@@ -177,11 +177,11 @@ and plain `cargo test` runs every crate's tests.
   - `changelog.rs`: the built-in copy of `CHANGELOG.md` for Help › What's new
   - `icons.rs`: background image loading and disk cache
   - `updater.rs`: in-app updates from GitHub releases
-  - `instance.rs`: keeps Slipway to one running copy
+  - `instance.rs`: keeps Tetherworks to one running copy
   - `theme.rs`, `widgets.rs`: Solus colours and fonts, card shapes, shared widgets
-- `crates/collection/` (`slipway-collection`): Blueprint Collection (card grid, filters, detail panel),
+- `crates/collection/` (`tetherworks-collection`): Blueprint Collection (card grid, filters, detail panel),
   `store.rs` (your collection, CSV export) and `motifs.rs` (card animations)
-- `crates/industry/` (`slipway-industry`): Industry Planner: `plan.rs` (plans, the worktree maths,
+- `crates/industry/` (`tetherworks-industry`): Industry Planner: `plan.rs` (plans, the worktree maths,
   shopping list), `canvas.rs` (the pannable worktree) and `lib.rs` (plan selection, dialogs)
 
 The version is set once, under `[workspace.package]` in the root `Cargo.toml`.

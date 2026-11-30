@@ -1,8 +1,8 @@
 //! The user's blueprint collection (`collection.json`): ownership, quantity, ME/TE,
 //! favourites, ignores and notes, plus CSV export. Same file format as the Python version.
 
-use slipway_core::esi::Owned;
-use slipway_core::gamedata::{Entry, ME_MAX, TE_MAX, atomic_write};
+use tetherworks_core::esi::Owned;
+use tetherworks_core::gamedata::{Entry, ME_MAX, TE_MAX, atomic_write};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

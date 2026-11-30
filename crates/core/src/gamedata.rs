@@ -10,15 +10,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const APP_NAME: &str = "Slipway";
+pub const APP_NAME: &str = "Tetherworks";
 pub const APP_TAGLINE: &str = "Industry & Blueprint Suite";
-/// Data folder name used before the rename to Slipway. Moved to the new name on first run.
-const LEGACY_DIR_NAME: &str = "EVE BPO Tracker";
+/// Data folder names used before the renames (newest first). The first one found is moved to the
+/// new name on first run.
+const LEGACY_DIR_NAMES: &[&str] = &["Slipway", "EVE BPO Tracker"];
 /// From Cargo.toml at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SDE_URL: &str =
     "https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip";
-pub const USER_AGENT: &str = "Slipway/0.5 (github.com/Unanimus9491/Slipway)";
+pub const USER_AGENT: &str = concat!("Tetherworks/", env!("CARGO_PKG_VERSION"), " (github.com/Unanimus9491/Tetherworks)");
 pub const ME_MAX: u8 = 10;
 pub const TE_MAX: u8 = 20;
 
@@ -130,8 +131,8 @@ pub fn data_dir() -> PathBuf {
     }
     .unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join(APP_NAME);
-    let legacy = base.join(LEGACY_DIR_NAME);
-    if !dir.exists() && legacy.is_dir() {
+    let legacy = LEGACY_DIR_NAMES.iter().map(|n| base.join(n)).find(|p| p.is_dir());
+    if let Some(legacy) = legacy.filter(|_| !dir.exists()) {
         // Carry existing progress over from the pre-rename folder. If the move fails
         // (e.g. the folder is open elsewhere), keep using the old one so nothing is lost.
         if fs::rename(&legacy, &dir).is_err() {
@@ -520,7 +521,7 @@ pub fn spawn_build(zip_path: Option<PathBuf>, ctx: eframe::egui::Context) -> Pro
         let result = match zip_path {
                 Some(path) => build_dataset(&path, &p),
                 None => {
-                    let tmp = std::env::temp_dir().join("slipway-sde.zip");
+                    let tmp = std::env::temp_dir().join("tetherworks-sde.zip");
                     let r = download_sde(&tmp, &p).and_then(|_| build_dataset(&tmp, &p));
                     let _ = fs::remove_file(&tmp);
                     r

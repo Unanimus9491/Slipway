@@ -3,11 +3,11 @@
 
 use crate::plan::{BpKind, Graph, Input, Node, Owned};
 use eframe::egui::{self, Align2, Color32, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
-use slipway_core::icons::Icons;
-use slipway_core::motifs::{MOTIF_R, Motif, paint_motif_at, paint_sweep};
-use slipway_core::recipes::{Activity, Recipes};
-use slipway_core::theme::*;
-use slipway_core::widgets::*;
+use tetherworks_core::icons::Icons;
+use tetherworks_core::motifs::{MOTIF_R, Motif, paint_motif_at, paint_sweep};
+use tetherworks_core::recipes::{Activity, Recipes};
+use tetherworks_core::theme::*;
+use tetherworks_core::widgets::*;
 use std::collections::HashMap;
 
 // World units (pixels at zoom 1).
@@ -751,7 +751,7 @@ fn draw_compact(
 mod tests {
     use super::*;
     use crate::plan::{GNode, Input, Owned};
-    use slipway_core::recipes::Recipe;
+    use tetherworks_core::recipes::Recipe;
 
     fn node(path: &str, inputs: usize, kids: Vec<Node>) -> Node {
         let recipe = Recipe { blueprint_id: 1, activity: Activity::Manufacturing, product_id: 1, product_qty: 1, time: 1, materials: vec![] };

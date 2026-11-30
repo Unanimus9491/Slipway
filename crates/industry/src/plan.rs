@@ -2,9 +2,9 @@
 //! and the maths that turns that into runs, materials and job time down the whole chain.
 
 use serde::{Deserialize, Serialize};
-use slipway_core::esi::{SyncedCopy, SyncedOriginal};
-use slipway_core::recipes::{Activity, Recipe, Recipes};
-use slipway_core::shared::{PlanRef, PlansView};
+use tetherworks_core::esi::{SyncedCopy, SyncedOriginal};
+use tetherworks_core::recipes::{Activity, Recipe, Recipes};
+use tetherworks_core::shared::{PlanRef, PlansView};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Deepest chain followed (guards against a recipe loop in odd game data).
@@ -620,7 +620,7 @@ pub fn shopping(g: &Graph) -> Shopping {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slipway_core::recipes::Item;
+    use tetherworks_core::recipes::Item;
 
     // A small chain: Widget ← Gear (manufactured, 10 per run) + Tritanium; Gear ← Tritanium + Alloy (reaction).
     const WIDGET: u32 = 1000;

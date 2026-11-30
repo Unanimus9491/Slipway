@@ -11,10 +11,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const REPO: &str = "Unanimus9491/Slipway";
-pub const ASSET_NAME: &str = "Slipway.exe";
-/// The exe's name before the rename to Slipway. An update from a copy with this name installs as Slipway.exe.
-const LEGACY_EXE: &str = "EVE-BPO-Tracker.exe";
+pub const REPO: &str = "Unanimus9491/Tetherworks";
+pub const ASSET_NAME: &str = "Tetherworks.exe";
+/// The exe's names before the renames. An update from a copy with one of these names installs
+/// as Tetherworks.exe beside it.
+const LEGACY_EXES: &[&str] = &["EVE-BPO-Tracker.exe", "Slipway.exe"];
 
 pub fn releases_page() -> String {
     format!("https://github.com/{REPO}/releases/latest")
@@ -141,10 +142,10 @@ fn old_path(exe: &Path) -> PathBuf {
     exe.with_extension("exe.old")
 }
 
-/// Where an update gets installed: over the running exe, or as Slipway.exe beside it
+/// Where an update gets installed: over the running exe, or as Tetherworks.exe beside it
 /// if the running copy still has the pre-rename name.
 fn target_for(exe: &Path) -> PathBuf {
-    let legacy = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(LEGACY_EXE));
+    let legacy = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| LEGACY_EXES.iter().any(|l| n.eq_ignore_ascii_case(l)));
     if legacy { exe.with_file_name(ASSET_NAME) } else { exe.to_path_buf() }
 }
 
@@ -240,7 +241,7 @@ pub fn clean_up_old() {
     let _ = std::fs::remove_file(exe.with_extension("exe.download")); // once only: an update may start soon
     let mut left = vec![old_path(&exe)];
     if let Some(dir) = exe.parent() {
-        left.push(old_path(&dir.join(LEGACY_EXE))); // after the update that renamed the exe
+        left.extend(LEGACY_EXES.iter().map(|l| old_path(&dir.join(l)))); // after an update that renamed the exe
     }
     std::thread::spawn(move || {
         for _ in 0..60 {
@@ -281,7 +282,7 @@ mod tests {
     #[test]
     fn picks_release_asset() {
         let json = r#"{"tag_name":"v0.4.0","body":"New stuff","draft":false,"prerelease":false,
-            "assets":[{"name":"Slipway.exe","browser_download_url":"https://github.com/x/y/releases/download/v0.4.0/Slipway.exe","size":1234}]}"#;
+            "assets":[{"name":"Tetherworks.exe","browser_download_url":"https://github.com/x/y/releases/download/v0.4.0/Tetherworks.exe","size":1234}]}"#;
         let u = pick_update(json, "0.3.2").unwrap().unwrap();
         assert_eq!((u.version.as_str(), u.size, u.notes.as_str()), ("0.4.0", 1234, "New stuff"));
         assert!(pick_update(json, "0.4.0").unwrap().is_none(), "same version");
@@ -304,7 +305,7 @@ mod tests {
                 let _ = s.write_all(&body);
             }
         });
-        format!("http://127.0.0.1:{port}/Slipway.exe")
+        format!("http://127.0.0.1:{port}/Tetherworks.exe")
     }
 
     #[test]
@@ -312,7 +313,7 @@ mod tests {
         let dir = std::env::temp_dir().join("bpo-test-update");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("Slipway.exe");
+        let exe = dir.join("Tetherworks.exe");
         std::fs::write(&exe, b"MZ old version").unwrap();
         let body = b"MZ new version!".to_vec();
         let info = UpdateInfo { version: "9.9.9".into(), notes: String::new(), url: serve_once(body.clone()), size: body.len() as u64 };
@@ -329,7 +330,7 @@ mod tests {
         let dir = std::env::temp_dir().join("bpo-test-update-bad");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("Slipway.exe");
+        let exe = dir.join("Tetherworks.exe");
         std::fs::write(&exe, b"MZ old version").unwrap();
         let body = b"<html>not an exe</html>".to_vec();
         let info = UpdateInfo { version: "9.9.9".into(), notes: String::new(), url: serve_once(body.clone()), size: body.len() as u64 };
@@ -348,7 +349,7 @@ mod tests {
         let body = b"MZ new version!".to_vec();
         let info = UpdateInfo { version: "9.9.9".into(), notes: String::new(), url: serve_once(body.clone()), size: body.len() as u64 };
         let out = swap_in(&exe, &info, &mut |_, _| {}).unwrap();
-        assert_eq!(out, dir.join("Slipway.exe"), "installs under the new name");
+        assert_eq!(out, dir.join("Tetherworks.exe"), "installs under the new name");
         assert_eq!(std::fs::read(&out).unwrap(), body);
         assert!(!exe.exists(), "old name gone");
         assert_eq!(std::fs::read(dir.join("EVE-BPO-Tracker.exe.old")).unwrap(), b"MZ old version");
@@ -356,9 +357,10 @@ mod tests {
 
     #[test]
     fn swap_paths() {
-        assert_eq!(target_for(Path::new(r"C:\Tools\Slipway.exe")), Path::new(r"C:\Tools\Slipway.exe"));
-        assert_eq!(target_for(Path::new("eve-bpo-tracker.exe")), Path::new("Slipway.exe"));
-        let exe = Path::new(r"C:\Tools\Slipway.exe");
-        assert_eq!(old_path(exe), Path::new(r"C:\Tools\Slipway.exe.old"));
+        assert_eq!(target_for(Path::new(r"C:\Tools\Tetherworks.exe")), Path::new(r"C:\Tools\Tetherworks.exe"));
+        assert_eq!(target_for(Path::new("eve-bpo-tracker.exe")), Path::new("Tetherworks.exe"));
+        assert_eq!(target_for(Path::new("Slipway.exe")), Path::new("Tetherworks.exe"));
+        let exe = Path::new(r"C:\Tools\Tetherworks.exe");
+        assert_eq!(old_path(exe), Path::new(r"C:\Tools\Tetherworks.exe.old"));
     }
 }

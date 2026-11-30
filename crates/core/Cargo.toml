@@ -1,6 +1,6 @@
 [package]
-name = "slipway-core"
-description = "Shared by Slipway and its tools: game data, EVE characters, settings, theme, updates, the Tool interface."
+name = "tetherworks-core"
+description = "Shared by Tetherworks and its tools: game data, EVE characters, settings, theme, updates, the Tool interface."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

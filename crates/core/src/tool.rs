@@ -1,4 +1,4 @@
-//! The interface every Slipway tool implements, so the shell can host it. Tools depend only on
+//! The interface every Tetherworks tool implements, so the shell can host it. Tools depend only on
 //! this crate, never on each other or on the app; they ask the shell for things through
 //! [`crate::shared::Request`].
 
@@ -71,7 +71,7 @@ pub trait Tool {
 /// The EVE character whose login unlocks tools that aren't ready yet.
 pub const DEVELOPER: &str = "Unanimus";
 
-/// The developer's character is logged in to Slipway. A quiet check on the saved character list:
+/// The developer's character is logged in to Tetherworks. A quiet check on the saved character list:
 /// no network, no message either way.
 pub fn is_developer(sh: &Shared) -> bool {
     sh.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(DEVELOPER))

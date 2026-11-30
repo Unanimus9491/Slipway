@@ -23,13 +23,17 @@ jobs:
         run: cargo build --release
 
       - name: Rename exe
-        run: Copy-Item target/release/slipway.exe Slipway.exe
+        # Slipway.exe is the same file under the old name, so copies of Slipway (0.6.x and earlier)
+        # can still find and install the update. Drop it once most people have moved to Tetherworks.
+        run: |
+          Copy-Item target/release/tetherworks.exe Tetherworks.exe
+          Copy-Item Tetherworks.exe Slipway.exe
 
       - name: Upload exe
         uses: actions/upload-artifact@v4
         with:
-          name: Slipway
-          path: Slipway.exe
+          name: Tetherworks
+          path: Tetherworks.exe
 
       - name: Release notes from CHANGELOG.md (version tags only)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -50,5 +54,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: Slipway.exe
+          files: |
+            Tetherworks.exe
+            Slipway.exe
           body_path: release_notes.md

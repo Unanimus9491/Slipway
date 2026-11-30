@@ -49,7 +49,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("slipway-settings-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tetherworks-settings-{name}-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::remove_file(dir.join("settings.json"));
         dir

@@ -176,9 +176,9 @@ pub fn paint_arc(p: &egui::Painter, c: Pos2, r: f32, frac: f32, stroke: Stroke) 
     p.add(egui::Shape::line(pts, stroke));
 }
 
-/// "⌂ Slipway": goes back to the hub. A small painted house, so it doesn't depend on font glyphs.
+/// "⌂ Tetherworks": goes back to the hub. A small painted house, so it doesn't depend on font glyphs.
 pub fn home_button(ui: &mut Ui) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap("Slipway".to_string(), font_bold(13.5), TEXT);
+    let galley = ui.painter().layout_no_wrap("Tetherworks".to_string(), font_bold(13.5), TEXT);
     let size = vec2(galley.size().x + 22.0 + 20.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let border = if resp.hovered() { GOLD_PALE } else { SLOT_BORDER };

@@ -2,8 +2,8 @@
 //! blueprint (one row per original you hold, and per group of identical copies), with filters.
 
 use crate::plan::{BpKind, BpOption, Ownership};
-use slipway_core::gamedata::Entry;
-use slipway_core::recipes::Recipes;
+use tetherworks_core::gamedata::Entry;
+use tetherworks_core::recipes::Recipes;
 use std::collections::{BTreeSet, HashMap};
 
 /// One blueprint type you own, and each original / copy group of it.
@@ -112,8 +112,8 @@ pub fn characters(all: &[Group]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slipway_core::esi::{SyncedCopy, SyncedOriginal};
-    use slipway_core::recipes::{Activity, Item, Recipe};
+    use tetherworks_core::esi::{SyncedCopy, SyncedOriginal};
+    use tetherworks_core::recipes::{Activity, Item, Recipe};
 
     fn recipes() -> Recipes {
         let r = |bp, product| Recipe {
