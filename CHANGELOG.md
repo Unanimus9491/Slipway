@@ -7,6 +7,9 @@ release uses its version's section. Newest first; one `## <version>` heading per
 - Safer game data updates: if a new download looks incomplete (far fewer blueprints or recipes than you have now, which happens when CCP changes the data format), your existing game data is kept and Tetherworks tells you why.
 - Your plans, settings, EVE logins and collection can't be lost to a damaged file any more: a file that can't be read is copied aside in your data folder (as name.corrupt-date-time.json) and you're told which ones, instead of it being silently replaced.
 
+- No more endless spinners: logging in, syncing, checking for updates and downloading now give up after a sensible wait and tell you plainly, instead of hanging when a server doesn't answer.
+- Syncing plays nicely with EVE's API limits: short waits are handled for you, a brief ESI hiccup is retried once, and if EVE asks Tetherworks to slow down the sync stops and tells you when to try again.
+
 ## 0.7.1
 - The app file now renames itself from Slipway.exe to Tetherworks.exe the first time it starts. A one-off note on the hub reminds you to re-pin it or remake any shortcut.
 

@@ -275,6 +275,9 @@ impl TetherworksApp {
             sh.sync_status = "Sync incomplete, nothing changed".into();
         }
         let sh = &mut self.sh;
+        if r.busy.is_some() {
+            sh.sync_status = "EVE's API is busy, nothing changed".into();
+        }
         sh.bump();
         if !r.errors.is_empty() && (sh.sync_manual || sh.accounts.iter().any(|a| a.needs_login)) {
             self.dialog = Dialog::Message { title: "EVE sync problems".into(), body: r.errors.join("\n") };

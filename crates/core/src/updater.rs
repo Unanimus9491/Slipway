@@ -86,7 +86,8 @@ fn pick_update(json: &str, current: &str) -> Result<Option<UpdateInfo>, String> 
 /// Ok(None) = up to date (or no public release to compare against).
 pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = match ureq::get(&url)
+    let mut resp = match crate::net::api()
+        .get(&url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -94,9 +95,11 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
         Ok(r) => r,
         // No releases yet, or the repo isn't public.
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
-        Err(e) => return Err(format!("Couldn't reach GitHub: {e}")),
+        // GitHub limits update checks per hour (the start-up check stays quiet about it).
+        Err(ureq::Error::StatusCode(403 | 429)) => return Err("GitHub is busy right now. Try again later.".into()),
+        Err(e) => return Err(crate::net::describe(&e, "GitHub")),
     };
-    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let text = resp.body_mut().read_to_string().map_err(|e| crate::net::describe(&e, "GitHub"))?;
     pick_update(&text, VERSION)
 }
 
@@ -168,16 +171,24 @@ fn swap_in(exe: &Path, info: &UpdateInfo, progress: &mut dyn FnMut(u64, u64)) ->
     let new = target.with_extension("exe.download");
 
     // 1. download next to the current exe (same drive, so the swap is a simple rename)
-    let mut resp = ureq::get(&info.url)
+    let mut resp = crate::net::download()
+        .get(&info.url)
         .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| format!("Download failed. {}", crate::net::describe(&e, "GitHub")))?;
     let mut reader = resp.body_mut().as_reader();
     let mut out = std::fs::File::create(&new).map_err(|e| permission_hint(e, &exe))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("Download interrupted: {e}"))?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(out);
+                let _ = std::fs::remove_file(&new);
+                return Err(format!("Download interrupted: {e}"));
+            }
+        };
         if n == 0 {
             break;
         }

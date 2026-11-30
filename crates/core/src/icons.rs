@@ -58,7 +58,7 @@ fn decode(bytes: &[u8]) -> Option<ColorImage> {
 }
 
 fn download(url: &str, limit: u64) -> Option<Vec<u8>> {
-    let mut resp = ureq::get(url).header("User-Agent", USER_AGENT).call().ok()?;
+    let mut resp = crate::net::icons().get(url).header("User-Agent", USER_AGENT).call().ok()?;
     let mut bytes = Vec::new();
     resp.body_mut().as_reader().take(limit).read_to_end(&mut bytes).ok()?;
     Some(bytes)

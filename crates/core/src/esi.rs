@@ -3,6 +3,7 @@
 //! Characters and their refresh tokens are stored in `accounts.json` in the data folder.
 
 use crate::gamedata::{USER_AGENT, atomic_write};
+use crate::net::{self, EsiError};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
@@ -157,14 +158,15 @@ fn character_from_jwt(token: &str) -> Result<(u64, String), String> {
 
 fn token_request(form: &[(&str, &str)]) -> Result<TokenResponse, TokenError> {
     let body: String = form.iter().map(|(k, v)| format!("{k}={}", url_encode(v))).collect::<Vec<_>>().join("&");
-    let mut resp = ureq::post(TOKEN_URL)
+    let mut resp = net::api()
+        .post(TOKEN_URL)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Host", "login.eveonline.com")
         .header("User-Agent", USER_AGENT)
         .send(body.as_str())
         .map_err(|e| match e {
             ureq::Error::StatusCode(400 | 401 | 403) => TokenError::Rejected,
-            e => TokenError::Other(format!("EVE login server: {e}")),
+            e => TokenError::Other(net::describe(&e, "EVE's login server")),
         })?;
     let text = resp.body_mut().read_to_string().map_err(|e| TokenError::Other(e.to_string()))?;
     serde_json::from_str(&text).map_err(|e| TokenError::Other(format!("Unexpected login response: {e}")))
@@ -411,27 +413,32 @@ pub fn summarise(
     }
 }
 
-fn fetch_blueprints(character_id: u64, access_token: &str) -> Result<Vec<EsiBlueprint>, String> {
+/// The headers every ESI request sends.
+fn esi_headers(bearer: &str) -> [(&'static str, &str); 4] {
+    [("Authorization", bearer), ("X-Compatibility-Date", COMPATIBILITY_DATE), ("User-Agent", USER_AGENT), ("Accept", "application/json")]
+}
+
+fn fetch_blueprints(character_id: u64, access_token: &str) -> Result<Vec<EsiBlueprint>, EsiError> {
+    let bearer = format!("Bearer {access_token}");
     let mut all = Vec::new();
     let mut page = 1;
     loop {
         let url = format!("{ESI_BASE}/characters/{character_id}/blueprints?page={page}");
-        let mut resp = ureq::get(&url)
-            .header("Authorization", &format!("Bearer {access_token}"))
-            .header("X-Compatibility-Date", COMPATIBILITY_DATE)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json")
-            .call()
-            .map_err(|e| format!("ESI blueprints request failed: {e}"))?;
+        let mut resp = net::esi_get(&url, &esi_headers(&bearer))?;
         let pages: u32 = resp
             .headers()
             .get("x-pages")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
-        let text = resp.body_mut().with_config().limit(50 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())?;
+        let text = resp
+            .body_mut()
+            .with_config()
+            .limit(50 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|e| EsiError::Other(net::describe(&e, "EVE's API")))?;
         let mut batch: Vec<EsiBlueprint> =
-            serde_json::from_str(&text).map_err(|e| format!("Unexpected blueprint data from ESI: {e}"))?;
+            serde_json::from_str(&text).map_err(|e| EsiError::Other(format!("Unexpected blueprint data from ESI: {e}")))?;
         all.append(&mut batch);
         if page >= pages {
             break;
@@ -569,16 +576,12 @@ pub fn format_remaining(secs: i64) -> String {
     }
 }
 
-fn fetch_jobs(character_id: u64, access_token: &str) -> Result<Vec<EsiJob>, ureq::Error> {
+fn fetch_jobs(character_id: u64, access_token: &str) -> Result<Vec<EsiJob>, EsiError> {
     let url = format!("{ESI_BASE}/characters/{character_id}/industry/jobs");
-    let mut resp = ureq::get(&url)
-        .header("Authorization", &format!("Bearer {access_token}"))
-        .header("X-Compatibility-Date", COMPATIBILITY_DATE)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/json")
-        .call()?;
-    let text = resp.body_mut().read_to_string()?;
-    serde_json::from_str(&text).map_err(|e| ureq::Error::Other(Box::new(e)))
+    let bearer = format!("Bearer {access_token}");
+    let mut resp = net::esi_get(&url, &esi_headers(&bearer))?;
+    let text = resp.body_mut().read_to_string().map_err(|e| EsiError::Other(net::describe(&e, "EVE's API")))?;
+    serde_json::from_str(&text).map_err(|e| EsiError::Other(format!("Unexpected industry job data from ESI: {e}")))
 }
 
 /// Turns ESI jobs into Tetherworks jobs, filling in the starting ME/TE from the blueprint list.
@@ -633,6 +636,8 @@ pub struct SyncResult {
     pub synced: Vec<String>,
     /// Problems, per character.
     pub errors: Vec<String>,
+    /// ESI asked us to stop for this many seconds, so the sync ended early.
+    pub busy: Option<u64>,
     /// Accounts with refreshed tokens / login flags, to save back.
     pub accounts: Vec<Account>,
     pub jobs: Vec<Job>,
@@ -652,7 +657,13 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
     let r = result.clone();
     std::thread::spawn(move || {
         let mut out = SyncResult::default();
+        // ESI asked us to stop (rate limit or error allowance): one message, no more requests.
+        // Characters not reached keep their saved data; nothing is applied unless all synced.
+        let mut busy: Option<u64> = net::esi_paused_for();
         for mut acc in accounts {
+            if busy.is_some() {
+                break;
+            }
             if acc.needs_login {
                 out.errors.push(format!("{}: needs to log in again", acc.name));
                 out.accounts.push(acc);
@@ -672,9 +683,13 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                             let jobs = if scopes.iter().any(|s| s == SCOPE_JOBS) {
                                 match fetch_jobs(acc.character_id, &t.access_token) {
                                     Ok(j) => Some(convert_jobs(&acc.name, &j, &bps)),
-                                    Err(ureq::Error::StatusCode(403)) => {
+                                    Err(EsiError::Status(403)) => {
                                         out.without_job_scope.push(acc.name.clone());
                                         Some(Vec::new())
+                                    }
+                                    Err(EsiError::Busy(secs)) => {
+                                        busy = Some(secs);
+                                        None
                                     }
                                     Err(e) => {
                                         out.errors.push(format!("{}: industry jobs: {e}", acc.name));
@@ -698,6 +713,7 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                                 out.synced.push(acc.name.clone());
                             }
                         }
+                        Err(EsiError::Busy(secs)) => busy = Some(secs),
                         Err(e) => out.errors.push(format!("{}: {e}", acc.name)),
                     }
                 }
@@ -708,6 +724,10 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                 Err(TokenError::Other(e)) => out.errors.push(format!("{}: {e}", acc.name)),
             }
             out.accounts.push(acc);
+        }
+        if let Some(secs) = busy {
+            out.errors.push(net::busy_message(secs));
+            out.busy = Some(secs);
         }
         if let Ok(mut g) = r.lock() {
             *g = Some(out);

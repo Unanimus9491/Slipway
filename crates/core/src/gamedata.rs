@@ -567,10 +567,11 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
 }
 
 pub fn download_sde(dest: &Path, p: &Progress) -> Result<(), String> {
-    let mut resp = ureq::get(SDE_URL)
+    let mut resp = crate::net::download()
+        .get(SDE_URL)
         .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+        .map_err(|e| format!("Download failed. {}", crate::net::describe(&e, "EVE's static data server")))?;
     let total: u64 = resp
         .headers()
         .get("content-length")
