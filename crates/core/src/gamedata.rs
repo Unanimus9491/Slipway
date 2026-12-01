@@ -309,14 +309,16 @@ fn report(p: &Progress, msg: &str, done: u64, total: u64) {
     }
 }
 
-#[derive(Deserialize)]
+/// A name in the SDE: one string, or one per language.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
-enum Name {
+pub enum Name {
     Langs(HashMap<String, String>),
     Plain(String),
 }
 impl Name {
-    fn en(self) -> String {
+    /// The English name (or any, if there's no English).
+    pub fn en(self) -> String {
         match self {
             Name::Plain(s) => s,
             Name::Langs(mut m) => m
@@ -414,6 +416,8 @@ pub struct Dataset {
     pub entries: Vec<Entry>,
     pub recipes: Recipes,
     pub skills: Vec<SkillType>,
+    /// Planetary Interaction data (`pi.json`); empty if the SDE has no PI files.
+    pub pi: crate::pi::PiData,
 }
 
 /// A skill from the game data, so tools look skills up by name instead of hard-coding IDs.
@@ -520,6 +524,71 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
 
+    // Planetary Interaction: schematics, plus the dogma (by attribute name) of PI buildings only
+    let pi = {
+        let sde_types: HashMap<u32, crate::pi::SdeType> = types
+            .iter()
+            .map(|(&id, t)| {
+                let (group, cat) = t.group_id.and_then(|g| groups.get(&g)).cloned().unwrap_or_default();
+                let category = cat.and_then(|c| categories.get(&c).cloned()).unwrap_or_default();
+                (id, crate::pi::SdeType { name: t.name.clone(), group, category, published: t.published })
+            })
+            .collect();
+        let mut rows: Vec<crate::pi::SchematicRow> = Vec::new();
+        if let Ok(f) = open_jsonl(&mut zip, "planetSchematics.jsonl") {
+            for_each_line(f, |l| {
+                if let Ok(r) = serde_json::from_str::<crate::pi::SchematicRow>(l) {
+                    rows.push(r);
+                }
+            })
+            .map_err(io)?;
+        }
+        let mut attr_names: HashMap<u32, String> = HashMap::new();
+        if !rows.is_empty()
+            && let Ok(f) = open_jsonl(&mut zip, "dogmaAttributes.jsonl")
+        {
+            #[derive(Deserialize)]
+            struct AttrRow {
+                _key: u32,
+                name: String,
+            }
+            for_each_line(f, |l| {
+                if let Ok(r) = serde_json::from_str::<AttrRow>(l) {
+                    attr_names.insert(r._key, r.name);
+                }
+            })
+            .map_err(io)?;
+        }
+        let mut dogma: HashMap<u32, HashMap<String, f64>> = HashMap::new();
+        if !attr_names.is_empty()
+            && let Ok(f) = open_jsonl(&mut zip, "typeDogma.jsonl")
+        {
+            #[derive(Deserialize)]
+            #[allow(non_snake_case)]
+            struct DogmaRow {
+                _key: u32,
+                #[serde(default)]
+                dogmaAttributes: Vec<DogmaValue>,
+            }
+            #[derive(Deserialize)]
+            #[allow(non_snake_case)]
+            struct DogmaValue {
+                attributeID: u32,
+                value: f64,
+            }
+            for_each_line(f, |l| {
+                if let Ok(r) = serde_json::from_str::<DogmaRow>(l)
+                    && sde_types.get(&r._key).is_some_and(|t| t.category == crate::pi::PI_CATEGORY)
+                {
+                    let m = r.dogmaAttributes.iter().filter_map(|a| Some((attr_names.get(&a.attributeID)?.clone(), a.value))).collect();
+                    dogma.insert(r._key, m);
+                }
+            })
+            .map_err(io)?;
+        }
+        if rows.is_empty() { crate::pi::PiData::default() } else { crate::pi::build(&sde_types, &dogma, rows) }
+    };
+
     report(p, "Reading blueprints…", 3, 5);
     let mut out = Vec::new();
     let mut recipes: Vec<Recipe> = Vec::new();
@@ -592,7 +661,7 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
     report(p, "Done", 5, 5);
     out.sort_by_key(|e| e.name.to_lowercase());
     recipes.sort_by_key(|r| r.blueprint_id);
-    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items), skills })
+    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items), skills, pi })
 }
 
 pub fn download_sde(dest: &Path, p: &Progress) -> Result<(), String> {

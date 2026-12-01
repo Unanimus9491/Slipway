@@ -11,6 +11,7 @@ use tetherworks_core::updater;
 use tetherworks_core::widgets::*;
 use tetherworks_collection::CollectionTool;
 use tetherworks_industry::IndustryTool;
+use tetherworks_pi::PiTool;
 use tetherworks_core::tool::Tool;
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use std::path::PathBuf;
@@ -67,7 +68,7 @@ impl TetherworksApp {
             .and_then(|k| CardStyle::from_key(&k))
             .unwrap_or(CardStyle::Chamfered);
         set_card_style(&ctx, style);
-        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CollectionTool::new(&sh)), Box::new(IndustryTool::new(&sh))];
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CollectionTool::new(&sh)), Box::new(IndustryTool::new(&sh)), Box::new(PiTool::new(&sh))];
         let dialog = if sh.entries.is_empty() {
             Dialog::FirstRun
         } else if sh.entries.iter().all(|e| e.market_path.is_empty()) {
@@ -198,11 +199,22 @@ impl TetherworksApp {
                     let _ = data::atomic_write(&self.sh.dir.join(data::SKILL_TYPES_FILE), &json);
                 }
                 self.sh.skill_types = Arc::new(dataset.skills);
+                // PI data: same rule, keep the old if the new looks broken
+                let pi_note = match tetherworks_core::pi::check_new(&dataset.pi, &self.sh.pi) {
+                    Ok(()) => {
+                        if let Ok(json) = serde_json::to_vec(&dataset.pi) {
+                            let _ = data::atomic_write(&self.sh.dir.join(tetherworks_core::pi::PI_FILE), &json);
+                        }
+                        self.sh.pi = Arc::new(dataset.pi);
+                        String::new()
+                    }
+                    Err(e) => format!("\n\n{e}"),
+                };
                 let n = dataset.entries.len();
                 self.sh.entries = Arc::new(data::load_entries(&path).unwrap_or(dataset.entries));
                 self.sh.recipes = Arc::new(dataset.recipes);
                 self.sh.bump();
-                self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.") };
+                self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.{pi_note}") };
             }
             Err(e) => {
                 self.dialog = Dialog::Message {

@@ -105,6 +105,8 @@ pub struct Shared {
     pub skills: Arc<HashMap<u64, esi::CharSkills>>,
     /// Skill names and IDs from the game data, so tools ask for skills by name.
     pub skill_types: Arc<Vec<gamedata::SkillType>>,
+    /// Planetary Interaction game data (schematics, tiers, planet types, building figures).
+    pub pi: Arc<crate::pi::PiData>,
     /// Bumped whenever `entries`, `recipes`, `accounts`, `details` or `jobs` change, so tools know to refresh.
     pub rev: u64,
     pub settings: Settings,
@@ -139,6 +141,7 @@ impl Shared {
             jobs: Arc::new(esi::load_jobs(&esi::jobs_path(&dir))),
             skills: Arc::new(esi::load_skills(&esi::skills_path(&dir))),
             skill_types: Arc::new(gamedata::load_skill_types(&dir)),
+            pi: Arc::new(crate::pi::PiData::load(&dir)),
             rev: 1,
             settings: Settings::load(&dir),
             dir,

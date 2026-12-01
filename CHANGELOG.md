@@ -6,10 +6,10 @@ release uses its version's section. Newest first; one `## <version>` heading per
 ## Unreleased
 - Safer game data updates: if a new download looks incomplete (far fewer blueprints or recipes than you have now, which happens when CCP changes the data format), your existing game data is kept and Tetherworks tells you why.
 - Your plans, settings, EVE logins and collection can't be lost to a damaged file any more: a file that can't be read is copied aside in your data folder (as name.corrupt-date-time.json) and you're told which ones, instead of it being silently replaced.
-
 - No more endless spinners: logging in, syncing, checking for updates and downloading now give up after a sensible wait and tell you plainly, instead of hanging when a server doesn't answer.
 - Syncing plays nicely with EVE's API limits: short waits are handled for you, a brief ESI hiccup is retried once, and if EVE asks Tetherworks to slow down the sync stops and tells you when to try again.
 - Character skills: Tetherworks now reads each character's skills when it syncs, ready for tools that need them (starting with Planetary Interaction). It asks for two more permissions at the EVE login, skills and Planetary Interaction, so log your characters in again once.
+- Planetary Interaction is on its way: its hub tile now shows as Under construction while it's being built. Updating game data also reads EVE's PI schematics and planet types, ready for it.
 
 ## 0.7.1
 - The app file now renames itself from Slipway.exe to Tetherworks.exe the first time it starts. A one-off note on the hub reminds you to re-pin it or remake any shortcut.

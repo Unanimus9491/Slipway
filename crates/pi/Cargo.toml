@@ -1,0 +1,13 @@
+[package]
+name = "tetherworks-pi"
+description = "Planetary Interaction, a Tetherworks tool: PI chains planned per character, checked against their skills, with totals."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+tetherworks-core.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true

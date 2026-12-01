@@ -8,6 +8,7 @@ pub mod icons;
 pub mod instance;
 pub mod motifs;
 pub mod net;
+pub mod pi;
 pub mod recipes;
 pub mod settings;
 pub mod shared;

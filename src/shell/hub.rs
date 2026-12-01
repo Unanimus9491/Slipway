@@ -18,13 +18,7 @@ pub struct Planned {
     pub icon: Icon,
 }
 
-pub const PLANNED: [Planned; 2] = [
-    Planned {
-        name: "Planetary Interaction",
-        tagline: "Colonies, extractors and production",
-        blurb: ["Your PI setups across characters.", "Extractor timers and output at a glance."],
-        icon: Icon::Planet,
-    },
+pub const PLANNED: [Planned; 1] = [
     Planned {
         name: "Fleet Planner",
         tagline: "Mining fleet output from fits, skills and pilots",
