@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "tetherworks"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "image",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "tetherworks-collection"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "rfd",
@@ -3003,7 +3003,7 @@ dependencies = [
 
 [[package]]
 name = "tetherworks-core"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "base64",
  "eframe",
@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "tetherworks-industry"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "serde",
@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "tetherworks-pi"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "serde",

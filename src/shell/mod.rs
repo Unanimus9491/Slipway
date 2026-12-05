@@ -210,11 +210,22 @@ impl TetherworksApp {
                     }
                     Err(e) => format!("\n\n{e}"),
                 };
+                // the map (PI Locations): same rule
+                let map_note = match tetherworks_core::map::check_new(&dataset.map, &self.sh.map) {
+                    Ok(()) => {
+                        if let Ok(json) = serde_json::to_vec(&dataset.map) {
+                            let _ = data::atomic_write(&self.sh.dir.join(tetherworks_core::map::MAP_FILE), &json);
+                        }
+                        self.sh.map = Arc::new(dataset.map);
+                        String::new()
+                    }
+                    Err(e) => format!("\n\n{e}"),
+                };
                 let n = dataset.entries.len();
                 self.sh.entries = Arc::new(data::load_entries(&path).unwrap_or(dataset.entries));
                 self.sh.recipes = Arc::new(dataset.recipes);
                 self.sh.bump();
-                self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.{pi_note}") };
+                self.dialog = Dialog::Message { title: "Game data updated".into(), body: format!("Loaded {n} blueprints.{pi_note}{map_note}") };
             }
             Err(e) => {
                 self.dialog = Dialog::Message {
@@ -279,6 +290,13 @@ impl TetherworksApp {
             }
             skills.retain(|id, _| sh.accounts.iter().any(|a| a.character_id == *id));
             esi::save_skills(&esi::skills_path(&sh.dir), &sh.skills);
+            // PI colonies: the same way
+            let colonies = Arc::make_mut(&mut sh.colonies);
+            for (id, c) in &r.colonies {
+                colonies.insert(*id, c.clone());
+            }
+            colonies.retain(|id, _| sh.accounts.iter().any(|a| a.character_id == *id));
+            tetherworks_core::colonies::save(&tetherworks_core::colonies::colonies_path(&sh.dir), &sh.colonies);
             sh.copies = Arc::new(r.copies.clone());
             sh.jobs = Arc::new(r.jobs.clone());
             sh.details = Arc::new(r.details.clone());
@@ -360,7 +378,7 @@ impl TetherworksApp {
                     }
                 }
                 Request::BuildGameData => self.start_build(None),
-                r @ (Request::StartPlan(_) | Request::OpenPlan(_)) => {
+                r @ (Request::StartPlan(_) | Request::OpenPlan(_) | Request::PlanWithPi { .. }) => {
                     let from = match self.screen {
                         Screen::Tool(i) => self.tools.get(i).map(|t| t.id()),
                         _ => None,

@@ -28,6 +28,8 @@ pub enum Request {
     StartPlan(u32),
     /// Open the Industry Planner on this saved plan.
     OpenPlan(u64),
+    /// Open the PI tool's "Plan with PI" dialog for this PI product, sized to make `qty`.
+    PlanWithPi { product: u32, qty: u64 },
 }
 
 impl Request {
@@ -36,6 +38,7 @@ impl Request {
     pub fn target(&self) -> Option<&'static str> {
         match self {
             Request::StartPlan(_) | Request::OpenPlan(_) => Some("industry"),
+            Request::PlanWithPi { .. } => Some("pi"),
             _ => None,
         }
     }
@@ -68,6 +71,14 @@ pub struct PlanRef {
 pub struct PlansView {
     /// Blueprint type → plans that build with it: final product first, then most recently edited.
     pub by_blueprint: HashMap<u32, Vec<PlanRef>>,
+}
+
+/// The PI tool's plans, as other tools need them (the Industry Planner's "Producing now").
+/// Published by the PI tool whenever its plans change.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PiPlansView {
+    /// PI product → (character ID, plan ID, rate per hour) of every plan that makes it.
+    pub by_product: std::collections::BTreeMap<u32, Vec<(u64, u64, u32)>>,
 }
 
 #[derive(Default)]
@@ -103,6 +114,12 @@ pub struct Shared {
     pub jobs: Arc<Vec<Job>>,
     /// Every character's skills from the last sync, by character ID (see `skill_level`).
     pub skills: Arc<HashMap<u64, esi::CharSkills>>,
+    /// K-space systems and their planets, from the game data (PI Locations).
+    pub map: Arc<crate::map::Map>,
+    /// The PI tool's plans, by product (see [`PiPlansView`]).
+    pub pi_plans: Arc<PiPlansView>,
+    /// Every character's PI colonies from the last sync, by character ID.
+    pub colonies: Arc<HashMap<u64, Vec<crate::colonies::Colony>>>,
     /// Skill names and IDs from the game data, so tools ask for skills by name.
     pub skill_types: Arc<Vec<gamedata::SkillType>>,
     /// Planetary Interaction game data (schematics, tiers, planet types, building figures).
@@ -140,6 +157,9 @@ impl Shared {
             plans: Arc::new(PlansView::default()),
             jobs: Arc::new(esi::load_jobs(&esi::jobs_path(&dir))),
             skills: Arc::new(esi::load_skills(&esi::skills_path(&dir))),
+            colonies: Arc::new(crate::colonies::load(&crate::colonies::colonies_path(&dir))),
+            map: Arc::new(crate::map::Map::load(&dir)),
+            pi_plans: Arc::new(PiPlansView::default()),
             skill_types: Arc::new(gamedata::load_skill_types(&dir)),
             pi: Arc::new(crate::pi::PiData::load(&dir)),
             rev: 1,
@@ -189,7 +209,7 @@ impl Shared {
         if self.sync.is_some() || self.accounts.is_empty() {
             return;
         }
-        self.sync = Some(esi::start_sync(self.accounts.to_vec(), self.ctx.clone()));
+        self.sync = Some(esi::start_sync(self.accounts.to_vec(), crate::colonies::known_names(&self.colonies), self.ctx.clone()));
         self.sync_manual = manual;
         self.sync_status = "Syncing with EVE…".into();
         self.sync_detail.clear();

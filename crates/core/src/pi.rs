@@ -46,6 +46,27 @@ pub struct Material {
     pub name: String,
     /// 0 = raw (P0) … 4 = advanced (P4).
     pub tier: u8,
+    /// m³ per unit (for how full storage is). 0 in PI data saved before 0.8.
+    #[serde(default)]
+    pub volume: f64,
+}
+
+/// What a PI building on a colony is, by its type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PinKind {
+    Factory(Factory),
+    Extractor,
+    Launchpad,
+    Storage,
+    CommandCenter,
+}
+
+/// One PI building type: its kind and how much it stores (m³).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PinInfo {
+    pub kind: PinKind,
+    #[serde(default)]
+    pub capacity: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -106,6 +127,10 @@ pub struct PiData {
     pub command_center: Vec<Fig>,
     /// Which figures are built-in rather than from the game data ("command center levels", …).
     pub builtin: Vec<String>,
+    /// Every PI building type (by type ID) and what it is, for reading colonies. Empty in PI data
+    /// saved before 0.8 (update game data to fill it).
+    #[serde(default)]
+    pub pins: BTreeMap<u32, PinInfo>,
 }
 
 impl PiData {
@@ -191,6 +216,10 @@ pub struct SdeType {
     pub group: String,
     pub category: String,
     pub published: bool,
+    /// m³ per unit.
+    pub volume: f64,
+    /// m³ it can hold.
+    pub capacity: f64,
 }
 
 /// One row of `planetSchematics.jsonl`.
@@ -218,17 +247,33 @@ pub struct SchematicType {
     pub quantity: u32,
 }
 
-/// The category PI buildings are in.
-pub const PI_CATEGORY: &str = "Planetary Interaction";
+/// The category name PI buildings were last seen in (CCP renamed it from "Planetary Interaction"). Used only when
+/// none of the buildings the schematics run on can be found; normally [`pi_category`] reads it from the game data.
+pub const PI_CATEGORY_FALLBACK: &str = "Planetary Industry";
+
+/// The category PI buildings are in, read from the game data: whichever category the buildings the schematics
+/// run on (their `pins`) belong to, so a rename by CCP can't break it. Falls back to [`PI_CATEGORY_FALLBACK`].
+pub fn pi_category(types: &HashMap<u32, SdeType>, rows: &[SchematicRow]) -> String {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for t in rows.iter().flat_map(|r| &r.pins).filter_map(|p| types.get(p)) {
+        if !t.category.is_empty() {
+            *seen.entry(t.category.as_str()).or_default() += 1;
+        }
+    }
+    seen.into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
+        .map_or_else(|| PI_CATEGORY_FALLBACK.to_string(), |(c, _)| c.to_string())
+}
 
 /// Builds the PI data. `types` covers every type; `dogma` holds the dogma attributes (by name) of
 /// the PI buildings only.
 pub fn build(types: &HashMap<u32, SdeType>, dogma: &HashMap<u32, HashMap<String, f64>>, rows: Vec<SchematicRow>) -> PiData {
     let mut builtin = Vec::new();
+    let category = pi_category(types, &rows);
     let name_of = |id: u32| types.get(&id).map(|t| t.name.clone()).unwrap_or_else(|| format!("Type {id}"));
 
     // planet types: "Planet (Barren)" → "Barren", kept if some PI building is named after it
-    let pi_names: Vec<&str> = types.values().filter(|t| t.category == PI_CATEGORY).map(|t| t.name.as_str()).collect();
+    let pi_names: Vec<&str> = types.values().filter(|t| t.category == category).map(|t| t.name.as_str()).collect();
     let mut planet_types: Vec<String> = types
         .values()
         .filter_map(|t| t.name.strip_prefix("Planet (")?.strip_suffix(')').map(str::to_string))
@@ -254,7 +299,7 @@ pub fn build(types: &HashMap<u32, SdeType>, dogma: &HashMap<u32, HashMap<String,
     let mut materials = BTreeMap::new();
     for r in &rows {
         for t in &r.types {
-            materials.entry(t._key).or_insert_with(|| Material { name: name_of(t._key), tier: tier_of(t._key, &made, 0) });
+            materials.entry(t._key).or_insert_with(|| Material { name: name_of(t._key), tier: tier_of(t._key, &made, 0), volume: types.get(&t._key).map_or(0.0, |t| t.volume) });
         }
     }
 
@@ -315,7 +360,7 @@ pub fn build(types: &HashMap<u32, SdeType>, dogma: &HashMap<u32, HashMap<String,
 
     // buildings: from dogma where the game data has them, else built-in (and say so)
     let group_fig = |group: &str| {
-        types.iter().filter(|(_, t)| t.category == PI_CATEGORY && t.group == group && t.published).find_map(|(id, _)| fig(*id))
+        types.iter().filter(|(_, t)| t.category == category && t.group == group && t.published).find_map(|(id, _)| fig(*id))
     };
     let mut b = BUILTIN_BUILDINGS;
     let mut pick = |slot: &mut Fig, found: Option<Fig>, what: &str| match found {
@@ -331,7 +376,28 @@ pub fn build(types: &HashMap<u32, SdeType>, dogma: &HashMap<u32, HashMap<String,
     builtin.push("extractor head".to_string());
     builtin.push("command center upgrade levels".to_string());
 
-    PiData { materials, schematics, planet_types, raw_planets, buildings: b, command_center: BUILTIN_COMMAND_CENTER.to_vec(), builtin }
+    // every building type, for reading colonies: factories by the schematics they run, the rest by group
+    let mut pins: BTreeMap<u32, PinInfo> = BTreeMap::new();
+    let info = |id: &u32, kind| PinInfo { kind, capacity: types.get(id).map_or(0.0, |t| t.capacity) };
+    for s in &schematics {
+        if let Some(r) = rows.iter().find(|r| r._key == s.id) {
+            for p in &r.pins {
+                pins.entry(*p).or_insert_with(|| info(p, PinKind::Factory(s.factory)));
+            }
+        }
+    }
+    for (id, t) in types.iter().filter(|(_, t)| t.category == category) {
+        let kind = match t.group.as_str() {
+            "Extractor Control Units" => PinKind::Extractor,
+            "Spaceports" => PinKind::Launchpad,
+            "Storage Facilities" => PinKind::Storage,
+            "Command Centers" => PinKind::CommandCenter,
+            _ => continue,
+        };
+        pins.entry(*id).or_insert_with(|| info(id, kind));
+    }
+
+    PiData { materials, schematics, planet_types, raw_planets, buildings: b, command_center: BUILTIN_COMMAND_CENTER.to_vec(), builtin, pins }
 }
 
 /// Checks fresh PI data before it replaces the current one (as `gamedata::check_new_data`).
@@ -460,12 +526,17 @@ impl PlanetPlan {
     }
 }
 
-/// Splits a chain across planets: raw materials in pairs that share a planet type (one extraction
-/// planet each, with the basic facilities that refine them), plus one factory planet for the
-/// advanced and high-tech steps. A simple first rule, which can be refined later.
-pub fn planets(pi: &PiData, nodes: &[ChainNode], heads_per_ecu: u32) -> Vec<PlanetPlan> {
+/// Splits a chain across planets that each fit a command center at `cc_level` (keeping
+/// `link_margin` for links). Raw materials that share a planet type go on one extraction planet,
+/// with the basic facilities that refine them, when the pair fits; otherwise each gets its own,
+/// and a raw material that still doesn't fit is spread over more planets of its type (an
+/// extractor each, basic facilities shared out). The advanced and high-tech steps go on a factory
+/// planet, split into Factory 1, 2… the same way. A planet that can't fit even when split as far
+/// as it goes stays as it is, and the fit check shows it over.
+pub fn planets(pi: &PiData, nodes: &[ChainNode], heads_per_ecu: u32, cc_level: u8, link_margin: f64) -> Vec<PlanetPlan> {
     let raws: Vec<u32> = raw_needs(nodes).keys().copied().collect();
     let types_of = |r: u32| pi.raw_planets.get(&r).cloned().unwrap_or_default();
+    let fits = |p: &PlanetPlan| fit(pi, p, cc_level, link_margin).fits();
     // basic facilities refining each raw
     let mut basics: BTreeMap<u32, u32> = BTreeMap::new();
     for n in nodes.iter().filter(|n| n.factory == Some(Factory::Basic)) {
@@ -475,38 +546,50 @@ pub fn planets(pi: &PiData, nodes: &[ChainNode], heads_per_ecu: u32) -> Vec<Plan
             }
         }
     }
+    let extraction = |rs: Vec<u32>, types: Vec<String>, basic: u32| PlanetPlan {
+        name: String::new(),
+        ecus: rs.len() as u32,
+        heads: rs.len() as u32 * heads_per_ecu,
+        basic,
+        raws: rs,
+        types,
+        advanced: 0,
+        high_tech: 0,
+        launchpads: 1,
+        storage: 0,
+    };
+    // `total` shared over `k` planets as evenly as it goes, larger shares first
+    let share = |total: u32, k: u32, i: u32| total / k + u32::from(i < total % k);
+    // one raw material over as few planets as fit
+    let single = |r: u32| -> Vec<PlanetPlan> {
+        let b = basics.get(&r).copied().unwrap_or(0);
+        let most = b.max(1);
+        let k = (1..=most).find(|&k| fits(&extraction(vec![r], types_of(r), share(b, k, 0)))).unwrap_or(most);
+        (0..k).map(|i| extraction(vec![r], types_of(r), share(b, k, i))).collect()
+    };
     // pair raws greedily by a shared planet type
     let mut left = raws.clone();
-    let mut groups: Vec<(Vec<u32>, Vec<String>)> = Vec::new();
+    let mut out: Vec<PlanetPlan> = Vec::new();
     while let Some(a) = left.first().copied() {
         left.remove(0);
         let ta = types_of(a);
         let partner = left.iter().position(|b| types_of(*b).iter().any(|t| ta.contains(t)));
-        match partner {
-            Some(i) => {
-                let b = left.remove(i);
-                let tb = types_of(b);
-                groups.push((vec![a, b], ta.into_iter().filter(|t| tb.contains(t)).collect()));
+        if let Some(i) = partner {
+            let b = left[i];
+            let tb = types_of(b);
+            let basic = basics.get(&a).copied().unwrap_or(0) + basics.get(&b).copied().unwrap_or(0);
+            let pair = extraction(vec![a, b], ta.iter().filter(|t| tb.contains(t)).cloned().collect(), basic);
+            if fits(&pair) {
+                left.remove(i);
+                out.push(pair);
+                continue;
             }
-            None => groups.push((vec![a], ta)),
         }
+        out.extend(single(a));
     }
-    let mut out: Vec<PlanetPlan> = groups
-        .into_iter()
-        .enumerate()
-        .map(|(i, (rs, types))| PlanetPlan {
-            name: format!("Extraction {}", i + 1),
-            ecus: rs.len() as u32,
-            heads: rs.len() as u32 * heads_per_ecu,
-            basic: rs.iter().map(|r| basics.get(r).copied().unwrap_or(0)).sum(),
-            raws: rs,
-            types,
-            advanced: 0,
-            high_tech: 0,
-            launchpads: 1,
-            storage: 0,
-        })
-        .collect();
+    for (i, p) in out.iter_mut().enumerate() {
+        p.name = format!("Extraction {}", i + 1);
+    }
     let adv: u32 = nodes.iter().filter(|n| n.factory == Some(Factory::Advanced)).map(|n| n.factories).sum();
     let ht: u32 = nodes.iter().filter(|n| n.factory == Some(Factory::HighTech)).map(|n| n.factories).sum();
     if adv + ht > 0 {
@@ -520,18 +603,61 @@ pub fn planets(pi: &PiData, nodes: &[ChainNode], heads_per_ecu: u32) -> Vec<Plan
                 });
             }
         }
-        out.push(PlanetPlan {
-            name: "Factory".into(),
+        let types = types.unwrap_or_default();
+        let factory = |k: u32, i: u32| PlanetPlan {
+            name: if k == 1 { "Factory".into() } else { format!("Factory {}", i + 1) },
             raws: vec![],
-            types: types.unwrap_or_default(),
+            types: types.clone(),
             ecus: 0,
             heads: 0,
             basic: 0,
-            advanced: adv,
-            high_tech: ht,
+            advanced: share(adv, k, i),
+            high_tech: share(ht, k, i),
             launchpads: 1,
             storage: 1,
+        };
+        let most = adv + ht;
+        let k = (1..=most).find(|&k| fits(&factory(k, 0))).unwrap_or(1);
+        out.extend((0..k).map(|i| factory(k, i)));
+    }
+    out
+}
+
+/// How many planets several plans need together on one character: a factory planet from one plan
+/// takes another's advanced and high-tech facilities when they fit together (and share a planet
+/// type), and extraction planets for the same raw materials merge the same way, sharing their
+/// extractor. Everything else stays a planet of its own.
+pub fn combined_planets(pi: &PiData, layouts: &[Vec<PlanetPlan>], cc_level: u8, link_margin: f64) -> Vec<PlanetPlan> {
+    let mut out: Vec<PlanetPlan> = Vec::new();
+    for p in layouts.iter().flatten() {
+        let merged = out.iter().enumerate().find_map(|(i, q)| {
+            let factory = p.ecus == 0 && q.ecus == 0;
+            let same_raws = p.ecus > 0 && q.ecus > 0 && p.raws == q.raws;
+            if !(factory || same_raws) {
+                return None;
+            }
+            let types: Vec<String> = q.types.iter().filter(|t| p.types.contains(t)).cloned().collect();
+            if types.is_empty() && !(p.types.is_empty() || q.types.is_empty()) {
+                return None;
+            }
+            let both = PlanetPlan {
+                name: q.name.clone(),
+                raws: q.raws.clone(),
+                types: if types.is_empty() { [&q.types[..], &p.types[..]].concat() } else { types },
+                ecus: q.ecus.max(p.ecus),
+                heads: q.heads.max(p.heads),
+                basic: q.basic + p.basic,
+                advanced: q.advanced + p.advanced,
+                high_tech: q.high_tech + p.high_tech,
+                launchpads: q.launchpads.max(p.launchpads),
+                storage: q.storage.max(p.storage),
+            };
+            fit(pi, &both, cc_level, link_margin).fits().then_some((i, both))
         });
+        match merged {
+            Some((i, both)) => out[i] = both,
+            None => out.push(p.clone()),
+        }
     }
     out
 }
@@ -579,9 +705,14 @@ pub(crate) mod tests {
     /// A small but real-shaped PI data set: Robotics (P3) from two P2s, four P1s and four raws,
     /// plus a P4 that needs a P3 and a P1.
     pub fn sample() -> PiData {
+        sample_in(PI_CATEGORY_FALLBACK)
+    }
+
+    /// [`sample`] with the PI buildings in the given category.
+    fn sample_in(cat: &str) -> PiData {
         let mut types: HashMap<u32, SdeType> = HashMap::new();
         let mut t = |id: u32, name: &str, group: &str, category: &str| {
-            types.insert(id, SdeType { name: name.into(), group: group.into(), category: category.into(), published: true });
+            types.insert(id, SdeType { name: name.into(), group: group.into(), category: category.into(), published: true, ..Default::default() });
         };
         for (id, p) in [(11, "Temperate"), (12, "Ice"), (13, "Gas"), (2014, "Oceanic"), (2015, "Lava"), (2016, "Barren"), (2017, "Storm"), (2063, "Plasma"), (30889, "Shattered")] {
             t(id, &format!("Planet ({p})"), "Planet", "Celestial");
@@ -597,21 +728,25 @@ pub(crate) mod tests {
         t(9848, "Robotics", "P3", "Planetary Commodities");
         t(2867, "Broadcast Node", "P4", "Planetary Commodities");
         // factories (pins) and buildings, named after their planet type
-        t(2469, "Lava Basic Industry Facility", "Processors", PI_CATEGORY);
-        t(2470, "Barren Basic Industry Facility", "Processors", PI_CATEGORY);
-        t(2471, "Plasma Advanced Industry Facility", "Processors", PI_CATEGORY);
-        t(2472, "Barren Advanced Industry Facility", "Processors", PI_CATEGORY);
-        t(2475, "Barren High-Tech Production Plant", "Processors", PI_CATEGORY);
-        t(2482, "Temperate High-Tech Production Plant", "Processors", PI_CATEGORY);
-        t(2848, "Barren Extractor Control Unit", "Extractor Control Units", PI_CATEGORY);
-        t(2544, "Barren Launchpad", "Spaceports", PI_CATEGORY);
-        t(2541, "Barren Storage Facility", "Storage Facilities", PI_CATEGORY);
-        t(3060, "Barren Base Metals Extractor", "Extractors", PI_CATEGORY);
-        t(3061, "Plasma Base Metals Extractor", "Extractors", PI_CATEGORY);
-        t(3062, "Plasma Noble Metals Extractor", "Extractors", PI_CATEGORY);
-        t(3063, "Lava Heavy Metals Extractor", "Extractors", PI_CATEGORY);
-        t(3064, "Lava Non-CS Crystals Extractor", "Extractors", PI_CATEGORY);
-        t(3065, "Plasma Heavy Metals Extractor", "Extractors", PI_CATEGORY);
+        t(2469, "Lava Basic Industry Facility", "Processors", cat);
+        t(2470, "Barren Basic Industry Facility", "Processors", cat);
+        t(2471, "Plasma Advanced Industry Facility", "Processors", cat);
+        t(2472, "Barren Advanced Industry Facility", "Processors", cat);
+        t(2475, "Barren High-Tech Production Plant", "Processors", cat);
+        t(2482, "Temperate High-Tech Production Plant", "Processors", cat);
+        t(2848, "Barren Extractor Control Unit", "Extractor Control Units", cat);
+        t(2544, "Barren Launchpad", "Spaceports", cat);
+        t(2541, "Barren Storage Facility", "Storage Facilities", cat);
+        t(3060, "Barren Base Metals Extractor", "Extractors", cat);
+        t(3061, "Plasma Base Metals Extractor", "Extractors", cat);
+        t(3062, "Plasma Noble Metals Extractor", "Extractors", cat);
+        t(3063, "Lava Heavy Metals Extractor", "Extractors", cat);
+        t(3064, "Lava Non-CS Crystals Extractor", "Extractors", cat);
+        t(3065, "Plasma Heavy Metals Extractor", "Extractors", cat);
+        t(2524, "Barren Command Center", "Command Centers", cat);
+        types.get_mut(&2541).unwrap().capacity = 12000.0;
+        types.get_mut(&2544).unwrap().capacity = 10000.0;
+        types.get_mut(&2398).unwrap().volume = 0.38;
         let mut dogma: HashMap<u32, HashMap<String, f64>> = HashMap::new();
         let mut d = |id: u32, kv: &[(&str, f64)]| {
             dogma.insert(id, kv.iter().map(|(k, v)| (k.to_string(), *v)).collect());
@@ -676,6 +811,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn knows_every_building_on_a_colony() {
+        let pi = sample();
+        let kind = |id: u32| pi.pins.get(&id).map(|p| p.kind);
+        assert_eq!(kind(2470), Some(PinKind::Factory(Factory::Basic)), "from the schematics it runs");
+        assert_eq!(kind(2472), Some(PinKind::Factory(Factory::Advanced)));
+        assert_eq!(kind(2482), Some(PinKind::Factory(Factory::HighTech)));
+        assert_eq!(kind(2848), Some(PinKind::Extractor));
+        assert_eq!(kind(2524), Some(PinKind::CommandCenter));
+        assert_eq!(pi.pins[&2541], PinInfo { kind: PinKind::Storage, capacity: 12000.0 });
+        assert_eq!(pi.pins[&2544], PinInfo { kind: PinKind::Launchpad, capacity: 10000.0 });
+        assert_eq!(kind(3060), None, "old-style extractors aren't buildings you can place");
+        assert_eq!(pi.materials[&2398].volume, 0.38);
+    }
+
+    #[test]
+    fn finds_the_pi_category_from_the_schematics() {
+        // CCP renamed "Planetary Interaction" to "Planetary Industry"; any future name works too
+        for cat in ["Planetary Industry", "Planetary Interaction", "Some Future Name"] {
+            let pi = sample_in(cat);
+            assert_eq!(pi.buildings.basic, Fig { cpu: 200, pg: 800 }, "{cat}");
+            assert_eq!(pi.buildings.storage, Fig { cpu: 500, pg: 700 }, "{cat}");
+            assert_eq!(pi.planet_types, ["Barren", "Lava", "Plasma", "Temperate"], "{cat}");
+            assert_eq!(pi.builtin, ["extractor head", "command center upgrade levels"], "{cat}: only these are built in");
+        }
+        assert_eq!(pi_category(&HashMap::new(), &[]), PI_CATEGORY_FALLBACK, "nothing to go on: the last known name");
+    }
+
+    #[test]
     fn falls_back_when_the_game_data_lacks_figures() {
         let mut types = HashMap::new();
         types.insert(2267, SdeType { name: "Base Metals".into(), ..Default::default() });
@@ -719,7 +882,8 @@ pub(crate) mod tests {
     fn splits_robotics_over_planets_and_checks_fit() {
         let pi = sample();
         let c = chain(&pi, 9848, 3.0);
-        let p = planets(&pi, &c, 6);
+        // Command Center Upgrades 5: the pairs fit
+        let p = planets(&pi, &c, 6, 5, 0.10);
         assert_eq!(p.len(), 3, "two extraction planets and a factory planet");
         assert!(p.iter().take(2).all(|e| e.ecus == 2 && e.heads == 12 && e.basic == 4 && e.launchpads == 1));
         let names: Vec<Vec<&str>> = p.iter().take(2).map(|e| e.raws.iter().map(|r| pi.name(*r)).collect()).collect();
@@ -738,10 +902,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn splits_planets_until_they_fit() {
+        let pi = sample();
+        let c = chain(&pi, 9848, 3.0);
+        // Command Center Upgrades 4: a pair is over 17,000 MW, so each raw gets its own planet
+        let p = planets(&pi, &c, 6, 4, 0.10);
+        let ext: Vec<&PlanetPlan> = p.iter().filter(|e| e.ecus > 0).collect();
+        assert_eq!(ext.len(), 4, "one extraction planet per raw");
+        assert!(ext.iter().all(|e| e.ecus == 1 && e.heads == 6 && e.basic == 2 && e.raws.len() == 1));
+        assert_eq!(ext.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Extraction 1", "Extraction 2", "Extraction 3", "Extraction 4"]);
+        assert!(p.iter().all(|e| fit(&pi, e, 4, 0.10).fits()));
+        // a big plan: one raw's basic facilities spread over more planets of its type
+        let big = chain(&pi, 9848, 30.0);
+        let p = planets(&pi, &big, 6, 4, 0.10);
+        assert!(p.iter().all(|e| fit(&pi, e, 4, 0.10).fits()), "every planet fits once split");
+        let base: Vec<&PlanetPlan> = p.iter().filter(|e| e.raws == [2267]).collect();
+        let want = basics_for(&big, 2267);
+        assert!(base.len() > 1, "Base Metals needs more than one planet");
+        assert_eq!(base.iter().map(|e| e.basic).sum::<u32>(), want, "every basic facility placed");
+        assert!(base.windows(2).all(|w| w[0].basic >= w[1].basic && w[0].basic - w[1].basic <= 1), "shared out evenly");
+        let adv: u32 = big.iter().filter(|n| n.factory == Some(Factory::Advanced)).map(|n| n.factories).sum();
+        assert_eq!(p.iter().map(|e| e.advanced).sum::<u32>(), adv);
+        // level 0 can't hold even one extractor and a basic: left as it is, and shown over
+        let p = planets(&pi, &c, 6, 0, 0.10);
+        assert!(p.iter().any(|e| !fit(&pi, e, 0, 0.10).fits()));
+    }
+
+    fn basics_for(c: &[ChainNode], raw: u32) -> u32 {
+        c.iter().filter(|n| n.factory == Some(Factory::Basic) && n.kids.iter().any(|k| c[*k].item == raw)).map(|n| n.factories).sum()
+    }
+
+    #[test]
+    fn plans_share_planets_when_they_fit() {
+        let pi = sample();
+        // two Robotics plans: their factory planets merge, and so do matching extraction planets
+        let a = planets(&pi, &chain(&pi, 9848, 3.0), 6, 5, 0.10);
+        let both = combined_planets(&pi, &[a.clone(), a.clone()], 5, 0.10);
+        assert!(both.len() < a.len() * 2, "shared planets counted once");
+        assert!(both.iter().all(|p| fit(&pi, p, 5, 0.10).fits()), "only merged where it still fits");
+        let adv: u32 = both.iter().map(|p| p.advanced).sum();
+        assert_eq!(adv, a.iter().map(|p| p.advanced).sum::<u32>() * 2, "every facility kept");
+        // one plan alone is unchanged
+        assert_eq!(combined_planets(&pi, std::slice::from_ref(&a), 5, 0.10), a);
+        // different raw materials never share
+        let x = PlanetPlan { name: "x".into(), raws: vec![2267], types: vec![], ecus: 1, heads: 1, basic: 0, advanced: 0, high_tech: 0, launchpads: 1, storage: 0 };
+        let y = PlanetPlan { raws: vec![2270], ..x.clone() };
+        assert_eq!(combined_planets(&pi, &[vec![x], vec![y]], 5, 0.10).len(), 2);
+    }
+
+    #[test]
     fn p4_factory_planet_is_barren_or_temperate() {
         let pi = sample();
         let c = chain(&pi, 2867, 1.0);
-        let p = planets(&pi, &c, 6);
+        let p = planets(&pi, &c, 6, 5, 0.10);
         let factory = p.last().unwrap();
         assert_eq!(factory.high_tech, 1);
         assert_eq!(factory.types, ["Barren"], "both Barren and Temperate host high-tech plants, but the advanced steps' pins narrow it");

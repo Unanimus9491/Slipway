@@ -2,6 +2,7 @@
 //! EVE characters every tool shares.
 
 use serde::{Deserialize, Serialize};
+use tetherworks_core::esi;
 use tetherworks_core::gamedata as data;
 use tetherworks_core::icons::{Icons, origin};
 use tetherworks_core::shared::Shared;
@@ -49,8 +50,8 @@ pub fn show(ui: &mut Ui, sh: &mut Shared, tools: &[Box<dyn Tool>], state: &mut H
                     section_label(ui, "TOOLS");
                     open = tiles(ui, sh, tools);
                     ui.add_space(26.0);
-                    section_label(ui, "EVE CHARACTERS");
-                    characters(ui, sh);
+                    characters_label(ui, sh);
+                    characters(ui, sh, state.test);
                     ui.add_space(26.0);
                     section_label(ui, "LINKS");
                     links(ui, sh, state);
@@ -268,31 +269,76 @@ fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, dim: f32) {
 }
 
 // ------------------------------------------------------------------ characters
-fn characters(ui: &mut Ui, sh: &mut Shared) {
+/// Every character chip is this wide, like the link buttons share one width.
+const CHAR_W: f32 = 196.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum CharState {
+    Ok,
+    /// The login lapsed or was revoked: nothing syncs.
+    Lapsed,
+    /// Syncs, but logged in before some newer permissions were asked for.
+    Outdated,
+}
+
+fn char_state(a: &esi::Account) -> CharState {
+    if a.needs_login {
+        CharState::Lapsed
+    } else if !a.missing_scopes.is_empty() {
+        CharState::Outdated
+    } else {
+        CharState::Ok
+    }
+}
+
+/// "EVE CHARACTERS", plus "· N need logging in again" when any do (warning colour if a login
+/// lapsed, else gold).
+fn characters_label(ui: &mut Ui, sh: &Shared) {
+    let states: Vec<CharState> = sh.accounts.iter().map(char_state).collect();
+    let n = states.iter().filter(|s| **s != CharState::Ok).count();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(egui::RichText::new("EVE CHARACTERS").font(font_bold(11.0)).color(MUTED));
+        if n > 0 {
+            let color = if states.contains(&CharState::Lapsed) { MISSING_WARN } else { GOLD_PALE };
+            let verb = if n == 1 { "needs" } else { "need" };
+            ui.label(egui::RichText::new(format!(" \u{b7} {n} {verb} logging in again")).font(font_bold(11.0)).color(color));
+        }
+    });
+    ui.add_space(6.0);
+}
+
+fn characters(ui: &mut Ui, sh: &mut Shared, test: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
         let syncing = sh.sync.is_some();
+        let synced = if syncing {
+            "Syncing\u{2026}".to_string()
+        } else if let Some(t) = &sh.last_synced {
+            format!("Synced {t}")
+        } else {
+            "Not synced yet".to_string()
+        };
         let mut login = false;
         for a in sh.accounts.iter() {
-            let initials: String = a.name.split_whitespace().take(2).filter_map(|w| w.chars().next()).collect();
-            let (status, warn) = if a.needs_login {
-                ("Log in again".to_string(), true)
-            } else if syncing {
-                ("Syncing…".to_string(), false)
-            } else if let Some(t) = &sh.last_synced {
-                (format!("Synced {t}"), false)
-            } else {
-                ("Not synced yet".to_string(), false)
+            let state = char_state(a);
+            let status = match state {
+                CharState::Lapsed => "Log in again",
+                CharState::Outdated => "Outdated scope",
+                CharState::Ok => &synced,
             };
-            let resp = chip(ui, Some(&initials.to_uppercase()), &a.name, &status, warn);
-            if a.needs_login
-                && resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Log this character in again").clicked()
-            {
+            let resp = char_chip(ui, a, state, status, test);
+            let resp = resp.on_hover_ui(|ui| char_tooltip(ui, a, state, &synced));
+            if state != CharState::Ok && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 login = true;
             }
         }
-        let add = if sh.accounts.is_empty() { "+ Log in with EVE" } else { "+ Add character" };
-        if add_chip(ui, add).clicked() {
+        let (add, tip) = if sh.accounts.is_empty() {
+            ("+ Log in with EVE", "Log in with EVE to fill in your blueprints from your characters.")
+        } else {
+            ("+ Add character", "Log in another character with EVE. Characters are shared by all tools.")
+        };
+        if add_chip_w(ui, add, CHAR_W).on_hover_text(tip).clicked() {
             login = true;
         }
         let note = if sh.accounts.is_empty() {
@@ -307,33 +353,82 @@ fn characters(ui: &mut Ui, sh: &mut Shared) {
     });
 }
 
-fn chip(ui: &mut Ui, avatar: Option<&str>, name: &str, status: &str, warn: bool) -> egui::Response {
+fn char_chip(ui: &mut Ui, a: &esi::Account, state: CharState, status: &str, test: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(CHAR_W, LINK_H), Sense::click());
+    let flagged = state != CharState::Ok;
+    let hovered = resp.hovered();
+    let border = match state {
+        _ if flagged && hovered => GOLD_PALE,
+        CharState::Lapsed => MISSING_WARN,
+        _ => SLOT_BORDER,
+    };
     let p = ui.painter();
-    let ng = p.layout_no_wrap(name.to_string(), font_bold(12.5), TEXT);
-    let sg = p.layout_no_wrap(status.to_string(), font(11.0), if warn { MISSING_WARN } else { MUTED });
-    let text_w = ng.size().x.max(sg.size().x);
-    let size = vec2(8.0 + 28.0 + 10.0 + text_w + 14.0, 44.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let p = ui.painter();
-    shape(p, rect, 8.0, CUT_SMALL, SLOT, Stroke::new(1.2, if warn && resp.hovered() { GOLD_PALE } else { SLOT_BORDER }));
+    shape(p, rect, 8.0, CUT_SMALL, SLOT, Stroke::new(1.2, border));
     let av = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 14.0), Vec2::splat(28.0));
-    if let Some(a) = avatar {
-        shape_fill(p, av, 14.0, 5.0, SLOT_LIT);
-        p.text(av.center(), Align2::CENTER_CENTER, a, font_bold(11.0), GOLD_PALE);
+    let initials: String = a.name.split_whitespace().take(2).filter_map(|w| w.chars().next()).collect();
+    shape_fill(p, av, 14.0, 5.0, SLOT_LIT);
+    p.text(av.center(), Align2::CENTER_CENTER, initials.to_uppercase(), font_bold(11.0), GOLD_PALE);
+    if flagged {
+        // "!" badge on the avatar's corner; a lapsed login pulses gently (Animations on).
+        let c = pos2(av.right() - 1.0, av.top() + 1.0);
+        let pulse = state == CharState::Lapsed && !hovered && animations() && !test;
+        let k = if pulse {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            let t = ui.input(|i| i.time);
+            1.0 + 0.09 * (1.0 - (t * std::f64::consts::TAU / 2.4).cos()) as f32
+        } else {
+            1.0
+        };
+        let color = if state == CharState::Lapsed { MISSING_WARN } else { GOLD };
+        p.circle_filled(c, 9.0 * k, SLOT);
+        p.circle_filled(c, 7.0 * k, color);
+        p.text(c, Align2::CENTER_CENTER, "!", font_bold(10.0 * k), GROUND);
     }
     let tx = av.right() + 10.0;
-    p.galley(pos2(tx, rect.center().y - ng.size().y - 1.0), ng, TEXT);
-    p.galley(pos2(tx, rect.center().y + 1.0), sg, MUTED);
+    let name_area = Rect::from_min_max(pos2(tx, rect.center().y - 17.0), pos2(rect.right() - 12.0, rect.center().y - 1.0));
+    marquee(ui, p, name_area, &a.name, font_bold(12.5), TEXT, SLOT, hovered, resp.id, test);
+    let status_color = match state {
+        CharState::Lapsed => MISSING_WARN,
+        CharState::Outdated => GOLD_PALE,
+        CharState::Ok => MUTED,
+    };
+    p.text(pos2(tx, rect.center().y + 1.0), Align2::LEFT_TOP, status, font(11.0), status_color);
     resp
 }
 
-fn add_chip(ui: &mut Ui, label: &str) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(label.to_string(), font_bold(12.5), MUTED);
-    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 28.0, 44.0), Sense::click());
-    let color = if resp.hovered() { GOLD_PALE } else { BORDER };
-    shape_stroke(ui.painter(), rect, 8.0, CUT_SMALL, Stroke::new(1.2, color));
-    ui.painter().galley(rect.center() - g.size() / 2.0, g, if resp.hovered() { TEXT } else { MUTED });
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+/// The chip's hover: the full name, then how it syncs, or what's wrong and what it affects.
+fn char_tooltip(ui: &mut Ui, a: &esi::Account, state: CharState, synced: &str) {
+    ui.set_max_width(320.0);
+    ui.label(egui::RichText::new(&a.name).font(font_bold(12.5)).color(TEXT));
+    let small = |ui: &mut Ui, text: &str, color: Color32| {
+        ui.label(egui::RichText::new(text).font(font(12.0)).color(color));
+    };
+    match state {
+        CharState::Lapsed => {
+            small(ui, "Login has lapsed, so nothing syncs for this character.", MISSING_WARN);
+            small(ui, "Click to log in again.", MUTED);
+        }
+        CharState::Outdated => {
+            small(ui, &with_what(synced, "blueprints"), MUTED);
+            ui.add_space(2.0);
+            egui::Grid::new(("scopes", a.character_id)).num_columns(2).spacing(vec2(14.0, 2.0)).show(ui, |ui| {
+                for scope in &a.missing_scopes {
+                    let (perm, tool) = esi::scope_use(scope);
+                    ui.label(egui::RichText::new(perm).font(font_bold(12.0)).color(GOLD_PALE));
+                    ui.label(egui::RichText::new(tool).font(font(12.0)).color(MUTED));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(2.0);
+            small(ui, "Click to log in again.", MUTED);
+        }
+        CharState::Ok => small(ui, &with_what(synced, "blueprints, jobs, skills and PI"), MUTED),
+    }
+}
+
+/// "Synced 21:42 · blueprints" after a sync; just "Syncing…" / "Not synced yet" otherwise.
+fn with_what(synced: &str, what: &str) -> String {
+    if synced.starts_with("Synced") { format!("{synced} \u{b7} {what}") } else { synced.to_string() }
 }
 
 // ------------------------------------------------------------------ links

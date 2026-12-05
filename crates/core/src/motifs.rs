@@ -1,5 +1,6 @@
 //! Card animations: the gold sweep on cards with running jobs, and the faint motif showing the
-//! kind of job (cog, counter-rings, chevrons). Shared by Blueprint Collection and Industry Planner.
+//! kind of job (cog, counter-rings, chevrons, ripple). Shared by Blueprint Collection, Industry
+//! Planner and the PI tool.
 
 use crate::theme::*;
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2, pos2, vec2};
@@ -42,6 +43,8 @@ pub enum Motif {
     Rings,
     /// Research: a ring of chevrons pointing the way they travel. ME clockwise, TE anticlockwise.
     Chevrons { clockwise: bool },
+    /// PI extraction: rings born at the centre, spreading out and fading, around a small core.
+    Ripple,
 }
 
 /// Radius of the motif on a Blueprint Collection card. It's centred on the card's corner, so three
@@ -68,7 +71,36 @@ pub fn paint_motif_at(p: &egui::Painter, rect: Rect, centre: Pos2, radius: f32, 
 fn motif_mesh(rect: Rect, centre: Pos2, radius: f32, cut: f32, motif: Motif, t: f32) -> egui::Mesh {
     let mut m = MotifMesh::new(rect, centre, cut, pale_gold_a(MOTIF_ALPHA));
     build_motif(&mut m, motif, t, radius);
+    if motif == Motif::Ripple {
+        // each ring fades on its own, so each is its own colour
+        for (r0, r1, alpha) in ripple_rings(t, radius) {
+            let mut ring = MotifMesh::new(rect, centre, cut, pale_gold_a(alpha));
+            ring.ring(r0, r1, 0.0, std::f32::consts::TAU);
+            m.mesh.append(ring.mesh);
+        }
+    }
     m.mesh
+}
+
+/// Seconds for a ripple ring to travel from the centre to the edge: six per motif turn, so the
+/// ripple loops with the other motifs.
+const RIPPLE_SECS: f32 = MOTIF_TURN_SECS / 6.0;
+
+/// The ripple's rings at time `t`: (inner radius, outer radius, alpha). Three rings a third of a
+/// cycle apart, each born at the centre at full width, fading in fast and out slowly as it spreads
+/// (agreed with Unan: no ring appears out of nowhere, and they keep their weight).
+fn ripple_rings(t: f32, radius: f32) -> Vec<(f32, f32, u8)> {
+    let u = radius / 100.0;
+    let peak = MOTIF_ALPHA as f32 * 1.3;
+    (0..3)
+        .filter_map(|k| {
+            let f = (t / RIPPLE_SECS + k as f32 / 3.0).rem_euclid(1.0);
+            let r = f * 90.0 * u; // outer edge stays inside the radius, like the cog's teeth
+            let half = 10.0 * u * (1.0 - f * 0.35) / 2.0;
+            let alpha = peak * (f * 9.0).min(1.0) * (1.0 - f).powf(0.6);
+            (r > 1.0 && alpha >= 1.0).then(|| ((r - half).max(0.0), r + half, alpha.round() as u8))
+        })
+        .collect()
 }
 
 fn build_motif(m: &mut MotifMesh, motif: Motif, t: f32, radius: f32) {
@@ -142,6 +174,8 @@ fn build_motif(m: &mut MotifMesh, motif: Motif, t: f32, radius: f32) {
                 }
             }
         }
+        // the core; the rings are added by `motif_mesh`, each with its own fade
+        Motif::Ripple => m.ring(0.0, 16.0 * u, 0.0, std::f32::consts::TAU),
     }
 }
 
@@ -251,8 +285,8 @@ mod tests {
         motif_mesh(rect, rect.right_bottom(), MOTIF_R, corner_cut(style, 10.0, CUT), motif, t)
     }
 
-    const ALL_MOTIFS: [Motif; 4] =
-        [Motif::Cog, Motif::Rings, Motif::Chevrons { clockwise: true }, Motif::Chevrons { clockwise: false }];
+    const ALL_MOTIFS: [Motif; 5] =
+        [Motif::Cog, Motif::Rings, Motif::Chevrons { clockwise: true }, Motif::Chevrons { clockwise: false }, Motif::Ripple];
 
     fn card_rect() -> Rect {
         Rect::from_min_size(pos2(40.0, 60.0), vec2(CARD_W, CARD_H))

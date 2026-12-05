@@ -28,7 +28,7 @@ pub const SCOPE_PLANETS: &str = "esi-planets.manage_planets.v1";
 pub const SCOPES: &str = "esi-characters.read_blueprints.v1 esi-industry.read_character_jobs.v1 esi-skills.read_skills.v1 esi-planets.manage_planets.v1";
 const AUTHORIZE_URL: &str = "https://login.eveonline.com/v2/oauth/authorize/";
 const TOKEN_URL: &str = "https://login.eveonline.com/v2/oauth/token";
-const ESI_BASE: &str = "https://esi.evetech.net";
+pub(crate) const ESI_BASE: &str = "https://esi.evetech.net";
 /// ESI behaviour version this code was written against.
 const COMPATIBILITY_DATE: &str = "2025-09-30";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -42,6 +42,29 @@ pub struct Account {
     /// Set when the token stops working and the character needs to log in again.
     #[serde(default)]
     pub needs_login: bool,
+    /// Permissions asked for since this character logged in (scope names), found at login and at
+    /// each sync. The hub flags the character "Outdated scope" until it logs in again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_scopes: Vec<String>,
+}
+
+/// Permissions added after the first release: a character whose login predates them still syncs
+/// its blueprints, but needs to log in again for what these unlock.
+pub const NEWER_SCOPES: [&str; 3] = [SCOPE_JOBS, SCOPE_SKILLS, SCOPE_PLANETS];
+
+/// Which of the newer permissions a login didn't grant.
+pub fn missing_scopes(granted: &[String]) -> Vec<String> {
+    NEWER_SCOPES.iter().filter(|s| !granted.iter().any(|g| g == *s)).map(|s| s.to_string()).collect()
+}
+
+/// What a permission is called on screen, and the tool that needs it.
+pub fn scope_use(scope: &str) -> (&'static str, &'static str) {
+    match scope {
+        SCOPE_JOBS => ("Read industry jobs", "Collection & Industry Planner \u{b7} jobs"),
+        SCOPE_SKILLS => ("Read skills", "Planetary Interaction \u{b7} skill check"),
+        SCOPE_PLANETS => ("Read colonies", "Planetary Interaction \u{b7} colonies"),
+        _ => ("Other permission", "Tetherworks"),
+    }
 }
 
 pub fn load_accounts(path: &Path) -> Vec<Account> {
@@ -268,7 +291,8 @@ fn run_login(url: &str, csrf: &str, verifier: &str, cancel: &AtomicBool) -> Resu
         TokenError::Other(m) => m,
     })?;
     let (character_id, name) = character_from_jwt(&tokens.access_token)?;
-    Ok(Account { character_id, name, refresh_token: tokens.refresh_token, needs_login: false })
+    let missing = missing_scopes(&scopes_from_jwt(&tokens.access_token));
+    Ok(Account { character_id, name, refresh_token: tokens.refresh_token, needs_login: false, missing_scopes: missing })
 }
 
 /// Reads one HTTP request. Returns None for requests that aren't the login callback (e.g. favicon).
@@ -419,7 +443,7 @@ pub fn summarise(
 }
 
 /// The headers every ESI request sends.
-fn esi_headers(bearer: &str) -> [(&'static str, &str); 4] {
+pub(crate) fn esi_headers(bearer: &str) -> [(&'static str, &str); 4] {
     [("Authorization", bearer), ("X-Compatibility-Date", COMPATIBILITY_DATE), ("User-Agent", USER_AGENT), ("Accept", "application/json")]
 }
 
@@ -655,6 +679,8 @@ pub struct SyncResult {
     pub skills: HashMap<u64, CharSkills>,
     /// Characters whose login predates skills and PI (need to log in again for them).
     pub without_new_scopes: Vec<String>,
+    /// PI colonies of every character that synced them, by character ID.
+    pub colonies: HashMap<u64, Vec<crate::colonies::Colony>>,
 }
 
 /// One character's skills: the level usable right now for each skill they have (an Alpha clone's
@@ -711,7 +737,8 @@ pub struct Sync {
     pub result: Arc<Mutex<Option<SyncResult>>>,
 }
 
-pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
+/// `planet_names`: planet names already known (from saved colonies), so only new ones are looked up.
+pub fn start_sync(accounts: Vec<Account>, mut planet_names: HashMap<u64, String>, ctx: eframe::egui::Context) -> Sync {
     let result = Arc::new(Mutex::new(None));
     let r = result.clone();
     std::thread::spawn(move || {
@@ -737,6 +764,7 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                 Ok(t) => {
                     acc.refresh_token = t.refresh_token; // EVE rotates refresh tokens
                     let scopes = scopes_from_jwt(&t.access_token);
+                    acc.missing_scopes = missing_scopes(&scopes);
                     match fetch_blueprints(acc.character_id, &t.access_token) {
                         Ok(bps) => {
                             let jobs = if scopes.iter().any(|s| s == SCOPE_JOBS) {
@@ -744,6 +772,7 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                                     Ok(j) => Some(convert_jobs(&acc.name, &j, &bps)),
                                     Err(EsiError::Status(403)) => {
                                         out.without_job_scope.push(acc.name.clone());
+                                        add_missing(&mut acc.missing_scopes, SCOPE_JOBS);
                                         Some(Vec::new())
                                     }
                                     Err(EsiError::Busy(secs)) => {
@@ -771,6 +800,7 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                                         }
                                         Err(EsiError::Status(403)) => {
                                             needs_login = true;
+                                            add_missing(&mut acc.missing_scopes, SCOPE_SKILLS);
                                             true
                                         }
                                         Err(EsiError::Busy(secs)) => {
@@ -782,10 +812,32 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
                                             false
                                         }
                                     });
+                            // PI colonies (Colonies tab), with the same permission
+                            let colonies_ok = skills_ok
+                                && (!has(SCOPE_PLANETS)
+                                    || match crate::colonies::fetch_colonies(acc.character_id, &t.access_token, &mut planet_names) {
+                                        Ok(c) => {
+                                            out.colonies.insert(acc.character_id, c);
+                                            true
+                                        }
+                                        Err(EsiError::Status(403)) => {
+                                            needs_login = true;
+                                            add_missing(&mut acc.missing_scopes, SCOPE_PLANETS);
+                                            true
+                                        }
+                                        Err(EsiError::Busy(secs)) => {
+                                            busy = Some(secs);
+                                            false
+                                        }
+                                        Err(e) => {
+                                            out.errors.push(format!("{}: PI colonies: {e}", acc.name));
+                                            false
+                                        }
+                                    });
                             if needs_login {
                                 out.without_new_scopes.push(acc.name.clone());
                             }
-                            if let Some(jobs) = jobs.filter(|_| skills_ok) {
+                            if let Some(jobs) = jobs.filter(|_| colonies_ok) {
                                 summarise(&acc.name, &bps, &mut out.owned, &mut out.details);
                                 summarise_copies(&acc.name, &bps, &mut out.copies);
                                 // research/copy jobs whose blueprint isn't in the list
@@ -820,6 +872,14 @@ pub fn start_sync(accounts: Vec<Account>, ctx: eframe::egui::Context) -> Sync {
         ctx.request_repaint();
     });
     Sync { result }
+}
+
+/// Notes a permission EVE refused even though the login lists it (e.g. revoked on EVE's site).
+fn add_missing(missing: &mut Vec<String>, scope: &str) {
+    if !missing.iter().any(|m| m == scope) {
+        missing.push(scope.to_string());
+        missing.sort_by_key(|m| NEWER_SCOPES.iter().position(|s| s == m));
+    }
 }
 
 pub fn accounts_path(dir: &Path) -> PathBuf {
@@ -993,5 +1053,24 @@ mod tests {
         let r = handle_callback(stream, "xyz").unwrap();
         assert_eq!(r.unwrap(), "abc-123");
         assert!(t.join().unwrap().contains("Logged in"));
+    }
+
+    #[test]
+    fn outdated_scopes() {
+        let all: Vec<String> = SCOPES.split(' ').map(String::from).collect();
+        assert!(missing_scopes(&all).is_empty());
+        let old = vec!["esi-characters.read_blueprints.v1".to_string(), SCOPE_JOBS.to_string()];
+        assert_eq!(missing_scopes(&old), vec![SCOPE_SKILLS, SCOPE_PLANETS]);
+        let mut m = vec![SCOPE_PLANETS.to_string()];
+        add_missing(&mut m, SCOPE_JOBS);
+        add_missing(&mut m, SCOPE_JOBS);
+        assert_eq!(m, vec![SCOPE_JOBS, SCOPE_PLANETS]);
+        for s in NEWER_SCOPES {
+            assert_ne!(scope_use(s).0, "Other permission");
+        }
+        // older accounts.json has no missing_scopes; an empty list isn't written
+        let a: Account = serde_json::from_str(r#"{"character_id":1,"name":"A","refresh_token":"x"}"#).unwrap();
+        assert!(a.missing_scopes.is_empty());
+        assert!(!serde_json::to_string(&a).unwrap().contains("missing_scopes"));
     }
 }

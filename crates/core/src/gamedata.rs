@@ -348,6 +348,10 @@ struct TypeRow {
     marketGroupID: Option<u32>,
     metaGroupID: Option<u32>,
     techLevel: Option<u32>,
+    #[serde(default)]
+    volume: Option<f64>,
+    #[serde(default)]
+    capacity: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -381,6 +385,8 @@ struct TypeInfo {
     market_group: Option<u32>,
     meta_group: Option<u32>,
     tech_level: Option<u32>,
+    volume: f64,
+    capacity: f64,
 }
 
 #[derive(Deserialize)]
@@ -418,6 +424,8 @@ pub struct Dataset {
     pub skills: Vec<SkillType>,
     /// Planetary Interaction data (`pi.json`); empty if the SDE has no PI files.
     pub pi: crate::pi::PiData,
+    /// K-space systems and their planets (`map.json`, PI Locations); empty if the SDE has no map files.
+    pub map: crate::map::Map,
 }
 
 /// A skill from the game data, so tools look skills up by name instead of hard-coding IDs.
@@ -506,6 +514,8 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
                     market_group: r.marketGroupID,
                     meta_group: r.metaGroupID,
                     tech_level: r.techLevel,
+                    volume: r.volume.unwrap_or(0.0),
+                    capacity: r.capacity.unwrap_or(0.0),
                 },
             );
         }
@@ -531,7 +541,7 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
             .map(|(&id, t)| {
                 let (group, cat) = t.group_id.and_then(|g| groups.get(&g)).cloned().unwrap_or_default();
                 let category = cat.and_then(|c| categories.get(&c).cloned()).unwrap_or_default();
-                (id, crate::pi::SdeType { name: t.name.clone(), group, category, published: t.published })
+                (id, crate::pi::SdeType { name: t.name.clone(), group, category, published: t.published, volume: t.volume, capacity: t.capacity })
             })
             .collect();
         let mut rows: Vec<crate::pi::SchematicRow> = Vec::new();
@@ -559,6 +569,7 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
             })
             .map_err(io)?;
         }
+        let pi_category = crate::pi::pi_category(&sde_types, &rows);
         let mut dogma: HashMap<u32, HashMap<String, f64>> = HashMap::new();
         if !attr_names.is_empty()
             && let Ok(f) = open_jsonl(&mut zip, "typeDogma.jsonl")
@@ -578,7 +589,7 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
             }
             for_each_line(f, |l| {
                 if let Ok(r) = serde_json::from_str::<DogmaRow>(l)
-                    && sde_types.get(&r._key).is_some_and(|t| t.category == crate::pi::PI_CATEGORY)
+                    && sde_types.get(&r._key).is_some_and(|t| t.category == pi_category)
                 {
                     let m = r.dogmaAttributes.iter().filter_map(|a| Some((attr_names.get(&a.attributeID)?.clone(), a.value))).collect();
                     dogma.insert(r._key, m);
@@ -587,6 +598,54 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
             .map_err(io)?;
         }
         if rows.is_empty() { crate::pi::PiData::default() } else { crate::pi::build(&sde_types, &dogma, rows) }
+    };
+
+    // The map (PI Locations): k-space systems and their planets. Optional: without it, Locations stays empty.
+    let map = {
+        // regions and constellations: names, and wormhole classes for systems that don't carry their own
+        #[derive(Deserialize)]
+        #[allow(non_snake_case)]
+        struct AreaRow {
+            _key: u32,
+            name: Option<Name>,
+            #[serde(default)]
+            wormholeClassID: Option<u8>,
+        }
+        let mut read_areas = |file: &str| -> Result<HashMap<u32, crate::map::Area>, String> {
+            let mut out = HashMap::new();
+            if let Ok(f) = open_jsonl(&mut zip, file) {
+                for_each_line(f, |l| {
+                    if let Ok(r) = serde_json::from_str::<AreaRow>(l) {
+                        out.insert(r._key, crate::map::Area { name: r.name.map(Name::en).unwrap_or_default(), class: r.wormholeClassID });
+                    }
+                })
+                .map_err(io)?;
+            }
+            Ok(out)
+        };
+        let regions = read_areas("mapRegions.jsonl")?;
+        let constellations = read_areas("mapConstellations.jsonl")?;
+        let mut systems: Vec<crate::map::SystemRow> = Vec::new();
+        if let Ok(f) = open_jsonl(&mut zip, "mapSolarSystems.jsonl") {
+            for_each_line(f, |l| {
+                if let Ok(r) = serde_json::from_str::<crate::map::SystemRow>(l) {
+                    systems.push(r);
+                }
+            })
+            .map_err(io)?;
+        }
+        let mut planets: Vec<crate::map::PlanetRow> = Vec::new();
+        if !systems.is_empty()
+            && let Ok(f) = open_jsonl(&mut zip, "mapPlanets.jsonl")
+        {
+            for_each_line(f, |l| {
+                if let Ok(r) = serde_json::from_str::<crate::map::PlanetRow>(l) {
+                    planets.push(r);
+                }
+            })
+            .map_err(io)?;
+        }
+        crate::map::build(systems, planets, &regions, &constellations, |id| types.get(&id).map(|t| t.name.clone()))
     };
 
     report(p, "Reading blueprints…", 3, 5);
@@ -661,7 +720,7 @@ pub fn build_dataset(zip_path: &Path, p: &Progress) -> Result<Dataset, String> {
     report(p, "Done", 5, 5);
     out.sort_by_key(|e| e.name.to_lowercase());
     recipes.sort_by_key(|r| r.blueprint_id);
-    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items), skills, pi })
+    Ok(Dataset { entries: out, recipes: Recipes::new(recipes, items), skills, pi, map })
 }
 
 pub fn download_sde(dest: &Path, p: &Progress) -> Result<(), String> {
@@ -883,7 +942,11 @@ mod build_tests {
 {"_key":201,"name":{"en":"Carbon Fiber Reaction Formula"},"groupID":1888,"published":true,"portionSize":1,"marketGroupID":3}
 {"_key":301,"name":{"en":"Hidden Blueprint"},"groupID":105,"published":false,"portionSize":1}
 {"_key":2505,"name":{"en":"Command Center Upgrades"},"groupID":1241,"published":true}
-{"_key":2506,"name":{"en":"Unpublished Skill"},"groupID":1241,"published":false}"#),
+{"_key":2506,"name":{"en":"Unpublished Skill"},"groupID":1241,"published":false}
+{"_key":2016,"name":{"en":"Planet (Barren)"},"groupID":7,"published":false}"#),
+            ("sde/mapRegions.jsonl", r#"{"_key":10000032,"name":{"en":"Sinq Laison","de":"Sinq Laison"},"constellationIDs":[20000001],"nebulaID":1,"position":{"x":0,"y":0,"z":0}}"#),
+            ("sde/mapSolarSystems.jsonl", r#"{"_key":30003490,"name":{"en":"Aere"},"regionID":10000032,"constellationID":20000001,"securityStatus":0.62,"planetIDs":[40221001],"position":{"x":0,"y":0,"z":0},"radius":1}"#),
+            ("sde/mapPlanets.jsonl", r#"{"_key":40221001,"solarSystemID":30003490,"celestialIndex":1,"typeID":2016,"orbitID":40221000,"radius":1,"position":{"x":0,"y":0,"z":0},"attributes":{},"statistics":{"density":1.0}}"#),
             ("sde/blueprints.jsonl", r#"{"_key":691,"maxProductionLimit":10,"activities":{"manufacturing":{"time":1,"products":[{"typeID":587,"quantity":1}],"materials":[{"typeID":34,"quantity":10}]},"research_material":{"time":1},"research_time":{"time":1},"copying":{"time":1}}}
 {"_key":101,"maxProductionLimit":1,"activities":{"manufacturing":{"time":1,"products":[{"typeID":100,"quantity":1}]}}}
 {"_key":201,"maxProductionLimit":1,"activities":{"reaction":{"time":1,"products":[{"typeID":200,"quantity":200}],"materials":[],"skills":[]}}}
@@ -897,6 +960,8 @@ mod build_tests {
         let p: Progress = Default::default();
         let data = build_dataset(&path, &p).unwrap();
         assert_eq!(data.skills, [SkillType { id: 2505, name: "Command Center Upgrades".into() }], "published skills only");
+        let aere = &data.map.systems[0];
+        assert_eq!((aere.name.as_str(), aere.region.as_str(), aere.planets[0].kind.as_str()), ("Aere", "Sinq Laison", "Barren"), "map read from the SDE layout");
         let out = data.entries;
         let names: Vec<_> = out.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Carbon Fiber Reaction Formula", "Loki Defensive Blueprint", "Rifter Blueprint"]);

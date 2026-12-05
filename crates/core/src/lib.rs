@@ -2,10 +2,12 @@
 //! updates, shared widgets, and the [`tool::Tool`] interface.
 
 pub mod changelog;
+pub mod colonies;
 pub mod esi;
 pub mod gamedata;
 pub mod icons;
 pub mod instance;
+pub mod map;
 pub mod motifs;
 pub mod net;
 pub mod pi;

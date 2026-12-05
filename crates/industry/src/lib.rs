@@ -6,7 +6,7 @@ mod mine;
 pub mod plan;
 
 use crate::canvas::JobInfo;
-use crate::canvas::{Action, View};
+use crate::canvas::{Action, PiSlot, View};
 use crate::plan::{BpChoice, BpKind, BpOption, Owned, Ownership, Plan, Shopping};
 use eframe::egui::{self, Align, Align2, Color32, CursorIcon, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use tetherworks_core::esi;
@@ -93,6 +93,8 @@ pub struct IndustryTool {
     histories: HashMap<u64, History>,
     /// The "Used in…" dropdown after the final product: where its box is, and the search text.
     used_in: Option<(Rect, String)>,
+    /// The Buy / Build with PI pop-up: which PI item, and its tile on screen.
+    pi_popup: Option<(u32, Rect)>,
     /// The front page shows "My blueprints" (else saved plans).
     mine_tab: bool,
     mine_filter: mine::Filter,
@@ -145,7 +147,7 @@ fn same_content(a: &Plan, b: &Plan) -> bool {
 
 /// Only quantities, ME/TE or the name differ: typing and stepper clicks in a row count as one step.
 fn minor_change(a: &Plan, b: &Plan) -> bool {
-    a.product_id == b.product_id && a.expanded == b.expanded && a.as_input == b.as_input && a.bp == b.bp
+    a.product_id == b.product_id && a.expanded == b.expanded && a.as_input == b.as_input && a.bp == b.bp && a.pi_build == b.pi_build
 }
 
 fn now_unix() -> i64 {
@@ -190,6 +192,7 @@ impl IndustryTool {
             published_rev: 0,
             histories: HashMap::new(),
             used_in: None,
+            pi_popup: None,
             mine_tab: false,
             mine_filter: mine::Filter::default(),
             mine_all: None,
@@ -212,6 +215,10 @@ impl IndustryTool {
                 tool.open_plan(p, true);
                 // BPO_TEST_STAGE=<path> opens that stage's pop-up
                 tool.selected = std::env::var("BPO_TEST_STAGE").ok();
+                // BPO_TEST_PIPOP=<item> opens that PI input's Buy / Build pop-up
+                if let Some(item) = std::env::var("BPO_TEST_PIPOP").ok().and_then(|v| v.parse::<u32>().ok()) {
+                    tool.pi_popup = Some((item, Rect::from_min_size(pos2(520.0, 330.0), vec2(64.0, 64.0))));
+                }
             }
             // BPO_TEST_MINE shows the My blueprints tab (BPO_TEST_SEARCH filters it, BPO_TEST_BUSY ticks Busy only)
             if std::env::var_os("BPO_TEST_MINE").is_some() {
@@ -728,8 +735,12 @@ impl IndustryTool {
             }
             return;
         };
-        let shopping = plan::shopping(&graph);
+        let pi_build = self.open.as_ref().map(|o| o.plan.pi_build.clone()).unwrap_or_default();
+        let full = plan::shopping(&graph);
+        let pi_slots = pi_slots(sh, &full, &pi_build);
+        let shopping = full.split_pi(&pi_build);
         let root = &graph.nodes[0].node;
+        let mut pi_act: Option<PiAct> = None;
 
         egui::Panel::right("shopping")
             .exact_size(290.0)
@@ -737,7 +748,11 @@ impl IndustryTool {
             .show(ui, |ui| {
                 // A solid scroll bar takes its own strip, so it never covers the quantities.
                 ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                egui::ScrollArea::vertical().show(ui, |ui| shopping_list(ui, &shopping, root, sh, &mut self.icons));
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if let Some(a) = shopping_list(ui, &shopping, root, sh, &mut self.icons, &pi_slots) {
+                        pi_act = Some(a);
+                    }
+                });
             });
 
         let mut changed = false;
@@ -842,6 +857,7 @@ impl IndustryTool {
                     sh.test,
                     !users.is_empty(),
                     self.used_in.is_some(),
+                    &pi_slots,
                 );
                 match action {
                     Some(Action::Expand(path)) => {
@@ -855,9 +871,18 @@ impl IndustryTool {
                         }
                         changed = true;
                     }
-                    Some(Action::Select(path)) => self.selected = Some(path),
+                    Some(Action::Select(path)) => {
+                        self.selected = Some(path);
+                        self.pi_popup = None;
+                    }
+                    Some(Action::PiInput(item, r)) => {
+                        self.selected = None;
+                        self.used_in = None;
+                        self.pi_popup = if self.pi_popup.is_some_and(|(i, _)| i == item) { None } else { Some((item, r)) };
+                    }
                     Some(Action::Deselect) => {
                         self.selected = None;
+                        self.pi_popup = None;
                         self.used_in = None;
                     }
                     Some(Action::UsedIn(r)) => {
@@ -871,7 +896,7 @@ impl IndustryTool {
                 ui.painter().text(
                     pos2(r.left() + 4.0, r.bottom() - 12.0),
                     Align2::LEFT_CENTER,
-                    "Drag to pan · scroll to zoom · click a gold-edged input to build it · click a stage for ME/TE and \"As Input\"",
+                    "Drag to pan · scroll to zoom · click a + input to build it · click a stage for ME/TE and \"As Input\"",
                     font(11.5),
                     MUTED,
                 );
@@ -901,8 +926,34 @@ impl IndustryTool {
                 {
                     changed |= self.stage_popup(ui, sh, &graph, &path, nr);
                 }
+                if let Some((item, at)) = self.pi_popup {
+                    let qty = shopping.items.iter().find(|i| i.0 == item).map(|i| i.1).or(shopping.pi.iter().find(|i| i.0 == item).map(|i| i.1)).unwrap_or(0);
+                    let slot = pi_slots.get(&item).cloned().unwrap_or_default();
+                    if let Some(a) = pi_popup(ui.ctx(), at, item, qty, &slot, sh) {
+                        pi_act = Some(a);
+                    }
+                }
             },
         );
+        // Buy / Build with PI, from the pop-up or the side panel
+        match pi_act {
+            Some(PiAct::Build(item)) | Some(PiAct::Buy(item)) => {
+                if let Some(o) = self.open.as_mut() {
+                    if matches!(pi_act, Some(PiAct::Build(_))) {
+                        o.plan.pi_build.insert(item);
+                    } else {
+                        o.plan.pi_build.remove(&item);
+                    }
+                    changed = true;
+                }
+            }
+            Some(PiAct::Plan(product, qty)) => {
+                self.pi_popup = None;
+                sh.requests.push(Request::PlanWithPi { product, qty });
+            }
+            Some(PiAct::Close) => self.pi_popup = None,
+            None => {}
+        }
         if refit {
             self.view.fit = true;
         }
@@ -1641,7 +1692,102 @@ fn blueprint_row(ui: &mut Ui, e: &Entry, owned: Owned, fav: bool, icons: &mut Ic
     resp
 }
 
-fn shopping_list(ui: &mut Ui, s: &Shopping, root: &plan::Node, sh: &Shared, icons: &mut Icons) {
+/// What the PI controls asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PiAct {
+    Build(u32),
+    Buy(u32),
+    /// PI Planner ›: open the PI tool for this product, sized to make this many.
+    Plan(u32, u64),
+    Close,
+}
+
+/// A PI product the Industry Planner can offer to build with Planetary Interaction: P1–P4 with a schematic.
+fn is_pi_product(sh: &Shared, item: u32) -> bool {
+    sh.pi.materials.get(&item).is_some_and(|m| m.tier >= 1) && sh.pi.recipe(item).is_some()
+}
+
+/// The PI products this plan buys or builds, with what your colonies are doing for each.
+fn pi_slots(sh: &Shared, s: &Shopping, pi_build: &std::collections::BTreeSet<u32>) -> HashMap<u32, PiSlot> {
+    let items: Vec<u32> = s.items.iter().map(|i| i.0).filter(|i| is_pi_product(sh, *i)).collect();
+    if items.is_empty() {
+        return HashMap::new();
+    }
+    let now = esi::now_unix();
+    let per_day = tetherworks_core::colonies::producing_per_day(&sh.pi, sh.colonies.values(), now);
+    let live = tetherworks_core::colonies::producing_now(&sh.pi, &sh.colonies, &sh.pi_plans.by_product, now);
+    let name = |id: u64| sh.accounts.iter().find(|a| a.character_id == id).map(|a| a.name.clone());
+    items
+        .into_iter()
+        .map(|i| {
+            let slot = PiSlot {
+                build: pi_build.contains(&i),
+                producing_now: live.get(&i).map(|ids| ids.iter().filter_map(|id| name(*id)).collect()).unwrap_or_default(),
+                per_day: per_day.get(&i).copied().unwrap_or(0.0),
+            };
+            (i, slot)
+        })
+        .collect()
+}
+
+/// A small text button for the side panel ("Build", "Buy").
+fn small_toggle(ui: &mut Ui, at: Rect, label: &str, tip: &str) -> bool {
+    let resp = ui.interact(at, ui.scope_id().with(("pi_toggle", label, at.min.x as i32, at.min.y as i32)), Sense::click());
+    let p = ui.painter();
+    shape_fill(p, at, 5.0, 5.0, SLOT);
+    shape_stroke(p, at, 5.0, 5.0, Stroke::new(1.0, if resp.hovered() { GOLD_PALE } else { Color32::from_rgb(0x4a, 0x44, 0x3e) }));
+    p.text(at.center(), Align2::CENTER_CENTER, label, font_bold(11.5), TEXT);
+    resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip).clicked()
+}
+
+/// The pop-up beside a clicked PI input: Buy / Build, what your colonies are doing, and
+/// PI Planner ›. Returns what was chosen.
+fn pi_popup(ctx: &egui::Context, at: Rect, item: u32, qty: u64, slot: &PiSlot, sh: &Shared) -> Option<PiAct> {
+    let mut act = None;
+    egui::Area::new(egui::Id::unique("pi_input_popup")).order(egui::Order::Foreground).fixed_pos(at.right_top() + vec2(10.0, -8.0)).constrain(true).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_width(290.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(sh.recipes.name(item)).font(font_bold(15.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("×").font(font(16.0)).color(MUTED)).frame(false)).on_hover_text("Close").clicked() {
+                        act = Some(PiAct::Close);
+                    }
+                });
+            });
+            let tier = sh.pi.tier(item);
+            ui.label(RichText::new(format!("P{tier} · {} needed for this plan", thousands(qty))).color(MUTED).font(font(12.0)));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if shaped_button(ui, "Buy", !slot.build, 30.0).on_hover_text("Buy it: it stays in the Shopping list").clicked() && slot.build {
+                    act = Some(PiAct::Buy(item));
+                }
+                if shaped_button(ui, "Build", slot.build, 30.0).on_hover_text("Make it with your planets: it moves to the Planetary Interaction section").clicked()
+                    && !slot.build
+                {
+                    act = Some(PiAct::Build(item));
+                }
+            });
+            ui.add_space(8.0);
+            if let Some(line) = slot.now_line() {
+                ui.label(RichText::new(format!("● {line}")).color(SUCCESS).font(font_bold(12.0)));
+            }
+            match slot.day_line() {
+                Some(line) => ui.label(RichText::new(line).color(GOLD_PALE).font(font_bold(12.5))),
+                None => ui.label(RichText::new("None of your colonies make this yet").color(MUTED).font(font(12.0))),
+            };
+            ui.add_space(8.0);
+            if shaped_button(ui, "PI Planner ›", false, 30.0).on_hover_text("Open the PI Planner to plan making it").clicked() {
+                act = Some(PiAct::Plan(item, qty));
+            }
+        });
+    });
+    act
+}
+
+fn shopping_list(ui: &mut Ui, s: &Shopping, root: &plan::Node, sh: &Shared, icons: &mut Icons, pi: &HashMap<u32, PiSlot>) -> Option<PiAct> {
+    let mut act = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new("Shopping list").font(font_bold(15.0)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1666,10 +1812,33 @@ fn shopping_list(ui: &mut Ui, s: &Shopping, root: &plan::Node, sh: &Shared, icon
             .font(font(12.0)),
     );
     ui.add_space(8.0);
-    for &(id, qty, buildable) in &s.items {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    for &(id, qty, _) in &s.items {
+        let slot = pi.get(&id);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if slot.is_some() { 52.0 } else { 30.0 }), Sense::hover());
         let p = ui.painter();
         p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, Color32::from_white_alpha(12)));
+        // a PI product: a second line with what your colonies make, and Build to make it yourself
+        let r = if let Some(slot) = slot {
+            let top = Rect::from_min_size(r.min, vec2(r.width(), 30.0));
+            let line2 = Rect::from_min_max(pos2(r.left() + 31.0, top.bottom()), pos2(r.right(), r.bottom() - 4.0));
+            let br = Rect::from_min_size(pos2(r.right() - 50.0, line2.top() - 1.0), vec2(50.0, 20.0));
+            let (text, colour) = match (slot.now_line(), slot.day_line()) {
+                (Some(now), _) => (format!("● {now}"), SUCCESS),
+                (None, Some(day)) => (day, GOLD_PALE),
+                _ => (String::new(), MUTED),
+            };
+            if !text.is_empty() {
+                let room = br.left() - 8.0 - line2.left();
+                ui.painter().text(pos2(line2.left(), line2.top() + 9.0), Align2::LEFT_CENTER, elide(ui.painter(), &text, font(11.5), room), font(11.5), colour);
+            }
+            if small_toggle(ui, br, "Build", "Build it with Planetary Interaction instead of buying it") {
+                act = Some(PiAct::Build(id));
+            }
+            top
+        } else {
+            r
+        };
+        let p = ui.painter();
         let ir = Rect::from_min_size(pos2(r.left(), r.center().y - 11.0), Vec2::splat(22.0));
         if let Some(t) = icons.item(id) {
             p.image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
@@ -1678,18 +1847,61 @@ fn shopping_list(ui: &mut Ui, s: &Shopping, root: &plan::Node, sh: &Shared, icon
         }
         let qg = p.layout_no_wrap(thousands(qty), font_bold(12.5), TEXT);
         let qx = r.right() - qg.size().x;
-        let mut tx = ir.right() + 9.0;
-        let room = qx - 10.0 - tx - if buildable { 40.0 } else { 0.0 };
-        let name = elide(p, sh.recipes.name(id), font(12.5), room);
-        tx = p.text(pos2(tx, r.center().y), Align2::LEFT_CENTER, name, font(12.5), TEXT).right();
-        if buildable {
-            let bg = p.layout_no_wrap("BUY".into(), font_bold(9.5), GOLD_PALE);
-            let br = Rect::from_min_size(pos2(tx + 6.0, r.center().y - 7.0), bg.size() + vec2(8.0, 4.0));
-            let pts = [br.left_top(), br.right_top(), br.right_bottom(), br.left_bottom(), br.left_top()];
-            p.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.0, pale_gold_a(130)), 3.0, 2.0));
-            p.galley(br.min + vec2(4.0, 2.0), bg, GOLD_PALE);
-        }
+        let tx = ir.right() + 9.0;
+        let name = elide(p, sh.recipes.name(id), font(12.5), qx - 10.0 - tx);
+        p.text(pos2(tx, r.center().y), Align2::LEFT_CENTER, name, font(12.5), TEXT);
         p.galley(pos2(qx, r.center().y - qg.size().y / 2.0), qg, TEXT);
+    }
+    // what you'll build with Planetary Interaction instead of buying
+    if !pi.is_empty() {
+        ui.add_space(16.0);
+        let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment([rule.left_center(), rule.right_center()], Stroke::new(1.0, BORDER));
+        ui.add_space(12.0);
+        ui.label(RichText::new("Planetary Interaction").font(font_bold(15.0)));
+        ui.label(RichText::new("PI items you'll build with your planets instead of buying.").color(MUTED).font(font(12.0)));
+        ui.add_space(6.0);
+        if s.pi.is_empty() {
+            ui.label(RichText::new("Nothing yet. Choose Build on a PI item to make it with your planets.").color(MUTED).font(font(12.0)));
+        }
+        for &(id, qty) in &s.pi {
+            let slot = pi.get(&id).cloned().unwrap_or_default();
+            let now = slot.now_line();
+            let h = 30.0 + if now.is_some() { 18.0 } else { 0.0 } + 18.0 + 28.0;
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+            let p = ui.painter();
+            p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, Color32::from_white_alpha(12)));
+            let top = Rect::from_min_size(r.min, vec2(r.width(), 30.0));
+            let ir = Rect::from_min_size(pos2(top.left(), top.center().y - 11.0), Vec2::splat(22.0));
+            if let Some(t) = icons.item(id) {
+                p.image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                shape_fill(p, ir, 4.0, 4.0, SLOT_LIT);
+            }
+            let qg = p.layout_no_wrap(thousands(qty), font_bold(12.5), TEXT);
+            let qx = top.right() - qg.size().x;
+            p.text(pos2(ir.right() + 9.0, top.center().y), Align2::LEFT_CENTER, elide(p, sh.recipes.name(id), font(12.5), qx - 10.0 - ir.right() - 9.0), font(12.5), TEXT);
+            p.galley(pos2(qx, top.center().y - qg.size().y / 2.0), qg, TEXT);
+            let mut y = top.bottom();
+            let x = r.left() + 31.0;
+            if let Some(now) = now {
+                p.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, elide(p, &format!("● {now}"), font(11.5), r.right() - x), font(11.5), SUCCESS);
+                y += 18.0;
+            }
+            // what your colonies make, then Buy and PI Planner › on a line of their own
+            let (day, colour) = slot.day_line().map_or(("Not produced yet".to_string(), MUTED), |d| (d, GOLD_PALE));
+            p.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, elide(p, &day, font(11.5), r.right() - x), font(11.5), colour);
+            y += 18.0;
+            let plan_w = p.layout_no_wrap("PI Planner ›".into(), font_bold(11.5), TEXT).size().x + 18.0;
+            let plan_r = Rect::from_min_size(pos2(r.right() - plan_w, y + 2.0), vec2(plan_w, 20.0));
+            let buy_r = Rect::from_min_size(pos2(plan_r.left() - 6.0 - 40.0, y + 2.0), vec2(40.0, 20.0));
+            if small_toggle(ui, plan_r, "PI Planner ›", "Open the PI Planner to plan making it") {
+                act = Some(PiAct::Plan(id, qty));
+            }
+            if small_toggle(ui, buy_r, "Buy", "Buy it instead: it moves back to the Shopping list") {
+                act = Some(PiAct::Buy(id));
+            }
+        }
     }
     ui.add_space(12.0);
     egui::Grid::new("plan_totals").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
@@ -1703,11 +1915,12 @@ fn shopping_list(ui: &mut Ui, s: &Shopping, root: &plan::Node, sh: &Shared, icon
     ui.add_space(12.0);
     ui.label(
         RichText::new(
-            "BUY = could be built, but bought as an input.\nGold-edged tiles can be built: click to add them to the tree.\nBPO / BPC on a tile = you own a blueprint for it.\nJob times use blueprint TE only (no skills or structures); materials use no structure or rig bonuses.",
+            "Tiles with a + can be built: click to add them to the tree. Gold edge = you own the blueprint, blue = simulated.\nBPO / BPC on a tile = you own a blueprint for it.\nJob times use blueprint TE only (no skills or structures); materials use no structure or rig bonuses.",
         )
         .color(MUTED)
         .font(font(11.5)),
     );
+    act
 }
 
 impl Tool for IndustryTool {

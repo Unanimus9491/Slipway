@@ -132,6 +132,35 @@ pub enum Action {
     Deselect,
     /// The "Used in…" box after the final product was clicked (its rect on screen).
     UsedIn(Rect),
+    /// A PI input was clicked: show its Buy / Build with PI pop-up (item, its tile on screen).
+    PiInput(u32, Rect),
+}
+
+/// A PI product's input tile: whether the plan builds it with PI, and what your colonies are doing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PiSlot {
+    pub build: bool,
+    /// Characters whose PI plan for it is running right now ("Producing now · <name>'s plan").
+    pub producing_now: Vec<String>,
+    /// Roughly how many all your colonies make a day.
+    pub per_day: f64,
+}
+
+impl PiSlot {
+    /// "Producing now · Unanimus's plan", "… · Unanimus's and Unanimax's plans".
+    pub fn now_line(&self) -> Option<String> {
+        let names: Vec<String> = self.producing_now.iter().map(|n| format!("{n}'s")).collect();
+        match names.len() {
+            0 => None,
+            1 => Some(format!("Producing now · {} plan", names[0])),
+            _ => Some(format!("Producing now · {} and {} plans", names[..names.len() - 1].join(", "), names[names.len() - 1])),
+        }
+    }
+
+    /// "Producing ~72/day".
+    pub fn day_line(&self) -> Option<String> {
+        (self.per_day >= 1.0).then(|| format!("Producing ~{}/day", thousands(self.per_day.round() as u64)))
+    }
 }
 
 /// Gap between the final product's card and the "Used in…" box.
@@ -359,6 +388,7 @@ pub fn show(
     test: bool,
     can_extend: bool,
     used_in_open: bool,
+    pi: &HashMap<u32, PiSlot>,
 ) -> (Option<Action>, Option<Rect>) {
     // (screenshot runs jump ahead so the sweep is mid-card)
     let anim_t = ui.input(|i| i.time) as f32 + if test { 2.6 } else { 0.0 };
@@ -454,6 +484,32 @@ pub fn show(
             let hovered = resp.hovered();
             draw_tile(&painter, r, z, &g, input, recipes, icons, hovered);
             let name = recipes.name(input.type_id);
+            // PI products: one cue, the tile's edge — faint gold (buy), gold (build), green (producing now)
+            if !input.buildable
+                && let Some(ps) = pi.get(&input.type_id)
+            {
+                let s = g.tile_w / 64.0;
+                let boxr = Rect::from_min_size(r.min, vec2(g.tile_w, g.box_h) * z);
+                // green only when you build it and your colonies are making it now; buying stays faint gold
+                let edge = if ps.build && !ps.producing_now.is_empty() {
+                    Stroke::new(1.6, SUCCESS)
+                } else if ps.build {
+                    Stroke::new(1.6, GOLD)
+                } else {
+                    Stroke::new(1.2, if hovered { GOLD_PALE } else { pale_gold_a(95) })
+                };
+                shape_stroke(&painter, boxr, 6.0 * s * z, 6.0 * s * z, edge);
+                let mut tip = format!("{name}\n{} needed · {}", thousands(input.qty), if ps.build { "Build" } else { "Buy" });
+                for line in [ps.now_line(), ps.day_line()].into_iter().flatten() {
+                    tip += &format!("\n{line}");
+                }
+                tip += "\nClick to buy or build";
+                let resp = resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() {
+                    action = Some(Action::PiInput(input.type_id, r));
+                }
+                continue;
+            }
             let tip = if !input.buildable {
                 format!("{name}\n{} (bought)", thousands(input.qty))
             } else if input.as_input {
@@ -550,26 +606,14 @@ fn draw_tile(p: &egui::Painter, r: Rect, z: f32, g: &Geo, input: &Input, recipes
     let boxr = Rect::from_min_size(r.min, vec2(g.tile_w, g.box_h) * z);
     let fill = if input.buildable && hovered { Color32::from_rgb(0x2a, 0x22, 0x16) } else { SLOT };
     shape_fill(p, boxr, 6.0 * s * z, 6.0 * s * z, fill);
-    let border = if input.as_input {
-        pale_gold_a(160)
-    } else if input.buildable {
-        GOLD.gamma_multiply(if hovered { 0.9 } else { 0.55 })
-    } else {
-        SLOT_BORDER
-    };
-    if input.as_input {
-        // dashed outline: bought, but could be built
-        let b = boxr.shrink(0.5);
-        let pts = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()];
-        p.extend(Shape::dashed_line(&pts, Stroke::new(1.2, border), 4.0 * z, 3.0 * z));
-    } else {
-        shape_stroke(p, boxr, 6.0 * s * z, 6.0 * s * z, Stroke::new(1.0, border));
-    }
+    // one look for every buildable tile: solid edge and "+"; gold if you hold the blueprint, sim-blue if not
+    let tone = if matches!(input.owned, Owned::None) { crate::SIM } else { GOLD };
+    let border = if input.buildable { tone.gamma_multiply(if hovered { 0.9 } else { 0.55 }) } else { SLOT_BORDER };
+    shape_stroke(p, boxr, 6.0 * s * z, 6.0 * s * z, Stroke::new(1.0, border));
     let ir = Rect::from_center_size(boxr.center(), Vec2::splat(g.box_h * 0.58 * z));
     icon(p, ir, input.type_id, recipes.name(input.type_id), icons);
     if input.buildable {
-        let mark = if input.as_input { "↺" } else { "+" };
-        p.text(boxr.right_top() + vec2(-3.0 * z, 1.0 * z), Align2::RIGHT_TOP, mark, font_bold((11.0 * s.max(0.8)) * z), GOLD);
+        p.text(boxr.right_top() + vec2(-3.0 * z, 1.0 * z), Align2::RIGHT_TOP, "+", font_bold((11.0 * s.max(0.8)) * z), tone);
     }
     match input.owned {
         _ if g.compact => {}

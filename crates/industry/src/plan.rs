@@ -36,6 +36,10 @@ pub struct Plan {
     /// ME/TE were changed by hand before blueprints could be chosen).
     #[serde(default)]
     pub bp: BTreeMap<u32, BpChoice>,
+    /// PI products (P1–P4) you'll build with Planetary Interaction instead of buying: they leave
+    /// the Shopping list for its Planetary Interaction section.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pi_build: BTreeSet<u32>,
     /// Unix time of the last change.
     #[serde(default)]
     pub edited: i64,
@@ -53,6 +57,7 @@ impl Plan {
             me: BTreeMap::new(),
             te: BTreeMap::new(),
             bp: BTreeMap::new(),
+            pi_build: BTreeSet::new(),
             edited: now,
         }
     }
@@ -589,6 +594,8 @@ fn merged(plan: &Plan, recipes: &Recipes, own: &Ownership, root: &Node) -> Optio
 pub struct Shopping {
     /// (type ID, quantity, could be built but is bought), most first.
     pub items: Vec<(u32, u64, bool)>,
+    /// PI products you're building with Planetary Interaction instead: (type ID, quantity), most first.
+    pub pi: Vec<(u32, u64)>,
     pub jobs: usize,
     /// Seconds, all jobs added up.
     pub time: f64,
@@ -598,6 +605,15 @@ pub struct Shopping {
 /// "Item name<TAB>quantity" line per item (the same shape EVE uses when you copy from an inventory).
 pub fn shopping_text(s: &Shopping, recipes: &Recipes) -> String {
     s.items.iter().map(|&(id, qty, _)| format!("{}\t{qty}", recipes.name(id))).collect::<Vec<_>>().join("\n")
+}
+
+impl Shopping {
+    /// Moves the items you build with PI out of the list to buy.
+    pub fn split_pi(mut self, pi_build: &BTreeSet<u32>) -> Self {
+        self.pi = self.items.iter().filter(|(id, _, _)| pi_build.contains(id)).map(|&(id, q, _)| (id, q)).collect();
+        self.items.retain(|(id, _, _)| !pi_build.contains(id));
+        self
+    }
 }
 
 pub fn shopping(g: &Graph) -> Shopping {
@@ -958,7 +974,18 @@ mod tests {
 
     #[test]
     fn shopping_list_as_text() {
-        let s = Shopping { items: vec![(TRIT, 697_560, false), (GEAR, 1_350, true)], jobs: 2, time: 0.0 };
+        let s = Shopping { items: vec![(TRIT, 697_560, false), (GEAR, 1_350, true)], jobs: 2, time: 0.0, ..Default::default() };
         assert_eq!(shopping_text(&s, &recipes()), "Tritanium\t697560\nGear\t1350");
     }
+
+    #[test]
+    fn pi_built_items_leave_the_shopping_list() {
+        let s = Shopping { items: vec![(9848, 100, false), (34, 5000, false), (2398, 400, false)], ..Default::default() };
+        let s = s.split_pi(&BTreeSet::from([9848, 2398]));
+        assert_eq!(s.items, [(34, 5000, false)], "only what you buy");
+        assert_eq!(s.pi, [(9848, 100), (2398, 400)]);
+        let old: Plan = serde_json::from_str(r#"{"id":1,"name":"x","product_id":1,"qty":1}"#).unwrap();
+        assert!(old.pi_build.is_empty(), "plans saved before this load");
+    }
+
 }
